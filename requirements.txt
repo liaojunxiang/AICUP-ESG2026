@@ -1,0 +1,9 @@
+pandas
+PyMuPDF
+requests
+tqdm
+chromadb
+sentence-transformers
+torch
+tenacity
+scikit-learn

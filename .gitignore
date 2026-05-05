@@ -18,7 +18,6 @@ env/
 PDF/
 PDF_cut/
 images_db/
-chroma_db/
 
 # Generated RAG artifacts and run outputs
 rag_summaries_cache.jsonl
