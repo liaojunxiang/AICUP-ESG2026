@@ -1,0 +1,43 @@
+# macOS / editor noise
+.DS_Store
+._*
+.vscode/
+
+# Python cache and local environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Large source/generated assets
+PDF/
+PDF_cut/
+images_db/
+chroma_db/
+
+# Generated RAG artifacts and run outputs
+rag_summaries_cache.jsonl
+verification_results.jsonl
+failed_entries.jsonl
+records/*.jsonl
+records/*.txt
+records/logs/
+error/
+
+# Ad-hoc smoke-test outputs
+records/smoke_*.jsonl
+records/smoke_*.txt
+
+# Keep labeled tabular data and source code trackable.
+!data/
+!data/*.csv
+!data/*.json
+!data/*.xlsx
+!scripts/
+!scripts/*.py
+!scripts/*.html

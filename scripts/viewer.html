@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ESG RAG 專家評審檢視器</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: #f1f1f1; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #888; border-radius: 10px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #555; }
+        .task-card { transition: all 0.2s ease-in-out; }
+        .task-card:hover { transform: translateX(4px); }
+    </style>
+</head>
+<body class="bg-slate-50 min-h-screen font-sans text-slate-900">
+
+    <!-- Header -->
+    <header class="bg-slate-900 text-white shadow-xl sticky top-0 z-50 border-b-4 border-emerald-500">
+        <div class="container mx-auto px-6 py-4 flex flex-col md:flex-row justify-between items-center">
+            <div class="flex items-center gap-3">
+                <span class="text-3xl">🕵️</span>
+                <div>
+                    <h1 class="text-xl font-black tracking-tight italic uppercase">AICUP 2026</h1>
+                    <p class="text-[10px] text-emerald-400 font-bold tracking-widest uppercase">ESG RAG Expert Evaluator</p>
+                </div>
+            </div>
+            <div class="mt-4 md:mt-0 flex gap-4">
+                <input type="file" id="fileInput" accept=".jsonl" class="hidden">
+                <label for="fileInput" class="bg-emerald-600 hover:bg-emerald-700 text-white px-6 py-2 rounded-xl cursor-pointer transition duration-200 shadow-lg font-bold text-sm flex items-center gap-2">
+                    <span>📂</span> 載入專家數據 (JSONL)
+                </label>
+                <div id="stats" class="text-xs self-center bg-slate-800 px-4 py-2 rounded-xl border border-slate-700 hidden">
+                    <span class="text-slate-400 mr-1 uppercase">Loaded:</span>
+                    <span id="totalCount" class="text-emerald-400 font-black">0</span>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <main class="container mx-auto px-6 py-8">
+        <!-- Controls -->
+        <div id="controls" class="mb-10 p-6 bg-white rounded-2xl shadow-sm border border-slate-200 flex flex-wrap gap-6 items-center hidden">
+            <div class="flex-1 min-w-[300px]">
+                <input type="text" id="searchInput" placeholder="搜尋公司、分析內容、ID..." 
+                    class="w-full px-5 py-3 rounded-xl bg-slate-50 border border-slate-200 focus:ring-4 focus:ring-emerald-100 focus:border-emerald-500 focus:outline-none transition-all text-sm">
+            </div>
+            <div>
+                <select id="typeFilter" class="px-5 py-3 rounded-xl bg-slate-50 border border-slate-200 focus:outline-none focus:ring-4 focus:ring-emerald-100 transition-all text-sm font-bold">
+                    <option value="all">所有類別</option>
+                    <option value="E">E (環境)</option>
+                    <option value="S">S (社會)</option>
+                    <option value="G">G (公司治理)</option>
+                </select>
+            </div>
+            <div class="flex gap-6 self-center">
+                <label class="flex items-center gap-2 text-xs font-black text-slate-500 cursor-pointer uppercase tracking-tighter">
+                    <input type="checkbox" id="promiseOnly" class="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500"> 僅承諾 (YES)
+                </label>
+                <label class="flex items-center gap-2 text-xs font-black text-slate-500 cursor-pointer uppercase tracking-tighter">
+                    <input type="checkbox" id="greenwashingOnly" class="w-4 h-4 rounded text-rose-600 focus:ring-rose-500"> 漂綠疑慮
+                </label>
+            </div>
+        </div>
+
+        <!-- Empty State -->
+        <div id="emptyState" class="text-center py-40">
+            <div class="text-8xl mb-6 grayscale opacity-20">📊</div>
+            <p class="text-2xl font-black text-slate-300">RAG 資料庫建置中...</p>
+            <p class="text-slate-400 mt-2">請上傳 rag_summaries_cache.jsonl 開始深度分析</p>
+        </div>
+
+        <!-- Data List -->
+        <div id="dataList" class="space-y-12"></div>
+    </main>
+
+    <!-- Modal -->
+    <div id="detailModal" class="fixed inset-0 bg-slate-900/98 hidden z-50 flex items-center justify-center p-4 backdrop-blur-md" onclick="closeModal()">
+        <div class="bg-white rounded-3xl shadow-2xl w-full max-w-6xl max-h-[95vh] overflow-hidden flex flex-col shadow-emerald-500/10" onclick="event.stopPropagation()">
+            <div id="modalContent" class="overflow-y-auto custom-scrollbar h-full"></div>
+        </div>
+    </div>
+
+    <script>
+        let allData = [];
+        const fileInput = document.getElementById('fileInput');
+        const dataList = document.getElementById('dataList');
+        const emptyState = document.getElementById('emptyState');
+        const stats = document.getElementById('stats');
+        const searchInput = document.getElementById('searchInput');
+        const typeFilter = document.getElementById('typeFilter');
+        const promiseOnly = document.getElementById('promiseOnly');
+        const greenwashingOnly = document.getElementById('greenwashingOnly');
+
+        fileInput.addEventListener('change', handleFile);
+        [searchInput, typeFilter, promiseOnly, greenwashingOnly].forEach(el => {
+            el.addEventListener('input', renderData);
+        });
+
+        function handleFile(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(event) {
+                const lines = event.target.result.split('\n');
+                allData = lines
+                    .filter(line => line.trim() !== '')
+                    .map(line => {
+                        try { return JSON.parse(line); } 
+                        catch(err) { return null; }
+                    })
+                    .filter(d => d !== null);
+
+                emptyState.classList.add('hidden');
+                document.getElementById('controls').classList.remove('hidden');
+                stats.classList.remove('hidden');
+                document.getElementById('totalCount').innerText = allData.length;
+                renderData();
+            };
+            reader.readAsText(file);
+        }
+
+        function renderData() {
+            const searchTerm = searchInput.value.toLowerCase();
+            const selectedType = typeFilter.value;
+            const filterPromise = promiseOnly.checked;
+            const filterGW = greenwashingOnly.checked;
+
+            const filtered = allData.filter(item => {
+                const matchSearch = (
+                    item.id.includes(searchTerm) || 
+                    item.company.toLowerCase().includes(searchTerm) ||
+                    (item.summary && item.summary.toLowerCase().includes(searchTerm))
+                );
+                const matchType = selectedType === 'all' || item.esg_type === selectedType;
+                const matchPromise = !filterPromise || item.promise_status === 'Yes';
+                const matchGW = !filterGW || item.evidence_quality === 'Not Clear';
+                return matchSearch && matchType && matchPromise && matchGW;
+            });
+
+            dataList.innerHTML = filtered.map(item => createCard(item)).join('');
+        }
+
+        function createCard(item) {
+            const esgColor = item.esg_type === 'E' ? 'emerald' : (item.esg_type === 'S' ? 'blue' : 'amber');
+            
+            // Parse summary bullet points
+            const tasks = item.summary.split('●').filter(t => t.includes('：'));
+            const taskHtml = tasks.map(t => {
+                const [titlePart, content] = t.split(']：');
+                const title = titlePart.replace(/\[公司:.*?\]\s*\[主題:.*?\]\s*/, '').replace('[', '').trim();
+                const badgeMatch = content.match(/判定為「(.*?)」/);
+                const badgeText = badgeMatch ? badgeMatch[1] : '';
+                const analysisText = content.replace(/判定為「.*?」。/, '').trim();
+                
+                let badgeColor = "bg-slate-100 text-slate-600";
+                if(["Yes", "Clear", "already"].includes(badgeText)) badgeColor = "bg-emerald-100 text-emerald-700";
+                if(["No", "Not Clear", "Misleading"].includes(badgeText)) badgeColor = "bg-rose-100 text-rose-700";
+
+                return `
+                    <div class="task-card bg-slate-50/50 p-4 rounded-2xl border border-slate-100 space-y-2">
+                        <div class="flex justify-between items-center">
+                            <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest">${title}</span>
+                            <span class="${badgeColor} px-2 py-0.5 rounded-lg text-[10px] font-black uppercase tracking-tighter border border-current/20">${badgeText}</span>
+                        </div>
+                        <p class="text-sm text-slate-700 leading-relaxed">${analysisText}</p>
+                    </div>
+                `;
+            }).join('');
+
+            return `
+                <div class="bg-white rounded-[2rem] shadow-sm border border-slate-200 overflow-hidden hover:shadow-2xl transition-all duration-500">
+                    <div class="flex flex-col lg:flex-row">
+                        <!-- Sidebar -->
+                        <div class="lg:w-80 p-8 bg-slate-50 border-b lg:border-b-0 lg:border-r border-slate-100 flex flex-col">
+                            <div class="flex justify-between items-center mb-6">
+                                <span class="text-[10px] font-black tracking-widest text-slate-400 uppercase bg-white px-3 py-1 rounded-full border border-slate-200 shadow-sm">ID: ${item.id}</span>
+                                <span class="text-xs font-black text-${esgColor}-600 uppercase tracking-tighter bg-${esgColor}-50 px-3 py-1 rounded-lg border border-${esgColor}-100">Type ${item.esg_type}</span>
+                            </div>
+                            <h2 class="text-3xl font-black text-slate-800 mb-6">${item.company}</h2>
+                            
+                            <p class="text-xs text-slate-500 font-bold mb-8 uppercase tracking-widest">ESG 報告頁面預覽</p>
+
+                            <div class="relative group cursor-pointer overflow-hidden rounded-2xl shadow-xl border-4 border-white mb-4" onclick="showModal('${item.id}')">
+                                <img src="${imagePath(item.image_path)}" class="w-full h-64 object-cover group-hover:scale-110 transition-transform duration-700" 
+                                     onerror="this.src='https://placehold.co/400x300?text=ESG+Page'">
+                                <div class="absolute inset-0 bg-emerald-600/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center backdrop-blur-[2px]">
+                                    <span class="text-white font-black text-xs bg-slate-900 px-4 py-2 rounded-full shadow-2xl">點擊放大報告</span>
+                                </div>
+                            </div>
+                            <p class="text-[10px] text-slate-400 text-center uppercase tracking-widest">點擊上圖查看原始報告頁面</p>
+                        </div>
+
+                        <!-- Main Content -->
+                        <div class="flex-1 p-8 lg:p-12 bg-white space-y-12">
+                            <!-- AI Expert Scorecard -->
+                            <div>
+                                <div class="flex items-center gap-3 mb-6">
+                                    <div class="w-10 h-10 bg-emerald-500 rounded-xl flex items-center justify-center text-white shadow-lg shadow-emerald-200">
+                                        <span class="text-xl">🤖</span>
+                                    </div>
+                                    <h3 class="text-xl font-black text-slate-800 tracking-tight">Vision LLM 專家分析報告</h3>
+                                </div>
+                                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    ${taskHtml}
+                                </div>
+                            </div>
+
+                            <!-- Ground Truth & Labels -->
+                            <div class="bg-slate-900 rounded-[1.5rem] p-8 text-white shadow-2xl relative overflow-hidden">
+                                <div class="absolute top-0 right-0 p-4 opacity-10 text-6xl">🎯</div>
+                                <h4 class="text-xs font-black text-emerald-400 uppercase tracking-widest mb-6 flex items-center gap-2">
+                                    <span class="w-2 h-2 bg-emerald-400 rounded-full animate-pulse"></span>
+                                    官方標註結果 (Ground Truth)
+                                </h4>
+                                <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
+                                    <div class="md:col-span-2 space-y-2">
+                                        <span class="text-[9px] font-bold text-slate-500 uppercase tracking-widest">承諾文字內容</span>
+                                        <p class="text-emerald-50 text-sm leading-relaxed font-medium border-l-2 border-emerald-500/30 pl-4">${item.promise_string || '無'}</p>
+                                    </div>
+                                    <div class="space-y-2">
+                                        <span class="text-[9px] font-bold text-slate-500 uppercase tracking-widest">驗證時間軸</span>
+                                        <p class="text-blue-300 text-sm font-black bg-blue-500/10 px-4 py-2 rounded-xl inline-block border border-blue-500/20">${item.verification_timeline || 'N/A'}</p>
+                                    </div>
+                                    <div class="md:col-span-3 space-y-2">
+                                        <span class="text-[9px] font-bold text-slate-500 uppercase tracking-widest">支持證據文字</span>
+                                        <p class="text-slate-300 text-sm leading-relaxed border-l-2 border-slate-700 pl-4">${item.evidence_string || '無'}</p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Original Captured Text (Moved Here) -->
+                            <div class="pt-6 border-t border-slate-100">
+                                <div class="flex items-center gap-2 mb-4 text-slate-400">
+                                    <span>📄</span>
+                                    <h4 class="text-xs font-black uppercase tracking-widest">原始擷取文字 (Source Text)</h4>
+                                </div>
+                                <div class="bg-slate-50 p-8 rounded-3xl border border-slate-200 relative">
+                                    <p class="text-slate-600 leading-relaxed italic text-sm">
+                                        ${item.original_data}
+                                    </p>
+                                    <div class="absolute -top-3 right-8 bg-white px-3 py-1 rounded-full border border-slate-200 text-[9px] font-black text-slate-400 uppercase tracking-tighter">
+                                        Original Segment
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function imagePath(path) {
+            if (!path) return '';
+            if (/^(https?:|file:|\/)/.test(path)) return path;
+            return `../${path}`;
+        }
+
+        function showModal(id) {
+            const item = allData.find(d => d.id === id);
+            if(!item) return;
+            
+            document.getElementById('modalContent').innerHTML = `
+                <div class="flex flex-col">
+                    <div class="bg-slate-100 p-2">
+                        <img src="${imagePath(item.image_path)}" class="w-full h-auto rounded-xl">
+                    </div>
+                    <div class="p-10 bg-white">
+                        <div class="flex justify-between items-center mb-8 pb-8 border-b border-slate-100">
+                            <div>
+                                <h3 class="text-4xl font-black text-slate-900">${item.company}</h3>
+                                <p class="text-emerald-600 font-black tracking-widest uppercase text-sm mt-1">原始報告詳情參考</p>
+                            </div>
+                            <button onclick="closeModal()" class="bg-slate-900 text-white px-8 py-3 rounded-2xl font-black shadow-xl hover:bg-slate-800 transition-all">關閉視窗</button>
+                        </div>
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-12 text-slate-600">
+                            <div class="space-y-4">
+                                <h5 class="text-xs font-black uppercase tracking-widest text-slate-400">官方標註與擷取文字</h5>
+                                <div class="bg-slate-900 p-6 rounded-2xl text-emerald-50 text-xs mb-4">
+                                    <span class="text-emerald-500 font-bold uppercase block mb-2 tracking-widest">Ground Truth</span>
+                                    ${item.promise_string || '無承諾文字'}
+                                </div>
+                                <p class="text-xl leading-relaxed italic font-medium bg-slate-50 p-8 rounded-3xl border border-slate-100">${item.original_data}</p>
+                            </div>
+                            <div class="space-y-4">
+                                <h5 class="text-xs font-black uppercase tracking-widest text-slate-400">AI 專家分析參考</h5>
+                                <div class="text-sm leading-loose bg-emerald-50/30 p-8 rounded-3xl border border-emerald-100">
+                                    ${item.summary.replace(/\[公司:.*?\]\s*\[主題:.*?\]\s*/, '').replace(/\n/g, '<br>')}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+            document.getElementById('detailModal').classList.remove('hidden');
+        }
+
+        function closeModal() {
+            document.getElementById('detailModal').classList.add('hidden');
+        }
+    </script>
+</body>
+</html>
