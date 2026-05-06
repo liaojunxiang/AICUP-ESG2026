@@ -19,10 +19,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 os.chdir(PROJECT_ROOT)
 
 # --- Configuration ---
-VAL_CSV = "data/vpesg_val_100.csv"
-IMAGE_DIR = "images_db"
-API_URL = "http://192.168.0.215:1234/v1/chat/completions"
-MODEL_NAME = "qwen3.6-35b-a3b"
+VAL_CSV = "./data/vpesg_val_100.csv"
+IMAGE_DIR = "./data/images_db"
+API_URL = "http://192.168.11.168:1234/v1/chat/completions"
+MODEL_NAME = "qwen/qwen3.6-35b-a3b"
 EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
 CHROMA_DB_PATH = "./chroma_db"
 COLLECTION_NAME = "esg_multimodal_rag"
@@ -272,7 +272,7 @@ def get_rag_context(row, embed_model, collection, k=4, candidate_k=12):
 
 def build_prompt(row, context_str):
     return (
-        "你是一位 ESG 競賽評審專家。圖片 [img-0] 是當前 ESG 報告頁面，"
+        "你是一位 ESG 競賽評審專家。隨附圖片是當前 ESG 報告頁面，"
         "請根據當前文本、圖片內容與歷史案例，完成四項子任務。\n\n"
         "【歷史參考案例 (RAG Context)】\n"
         f"{context_str}\n\n"
@@ -283,10 +283,29 @@ def build_prompt(row, context_str):
         f"- ESG 主題：{row.get('esg_type', '')}\n"
         f"- 待分析文本：{row['data']}\n\n"
         "【判斷規則】\n"
-        "1. promise_status：只有當文本表達可抽取的承諾、責任、管理方針、持續行動、"
-        "具體目標或未來/持續改善義務時才判 Yes。單純獎項、既有成果、重大性分析、"
-        "風險辨識、治理架構、揭露流程、新聞事件或一般活動描述，若沒有承諾語意，判 No。\n"
-        "2. 若 promise_status 為 No，其他三欄必須都是 N/A。\n"
+        "1. promise_status：先判斷文本是否有可抽取的 ESG 承諾語意。"
+        "若文本表達目的、責任、承諾、管理方針、持續行動、規劃、期望、"
+        "具體目標或未來/持續改善義務，且連到明確對象、行動、制度、需求或改善方向，判 Yes。"
+        "若只有歷史成果、已取得認證、已完成結案、統計數據、合規揭露、內控/治理架構存在、"
+        "新聞事件或一般活動描述，沒有後續承諾或改善義務，判 No。"
+        "注意：漂綠風險不等於 promise_status 為 No；若有承諾但證據空泛、誇大或難驗證，"
+        "promise_status 仍可為 Yes，並在 evidence_quality 判 Not Clear 或 Misleading。\n"
+        "   任務一正例："
+        "「為達成風險治理目標，推動風險管理機制」、"
+        "「規劃員工發展計畫，期能強化員工專業技能」、"
+        "「期望透過平台滿足弱勢族群保障需求」、"
+        "「回應 SDGs 之承諾與行動，檢視永續策略進展」皆判 Yes。\n"
+        "   任務一反例："
+        "「2024 年申訴案件均已結案」、"
+        "「已取得綠建築認證並揭露使用率」、"
+        "「將永續資訊納入內控制度以確保報導完整」、"
+        "「ESG 成為公司努力方向」但未說明具體行動，皆判 No。\n"
+        "2. 四項任務有明確依賴關係：先判 promise_status。若 promise_status 為 No，"
+        "代表沒有可評估承諾，其他三欄必須都是 N/A，不要再推論證據、品質或時程。"
+        "若 promise_status 為 Yes，則 evidence_status 與 verification_timeline 原則上要繼續判斷；"
+        "不要因為承諾有漂綠風險或證據不足就把後三欄全部判 N/A。"
+        "此時 evidence_status 可為 Yes 或 No；只有 evidence_status 為 No 時，"
+        "evidence_quality 才應為 N/A。\n"
         "3. evidence_status：在 promise_status 為 Yes 時，若文本或圖片提供執行計畫、"
         "制度、量化數據、標準、第三方驗證、已完成紀錄或具體做法，判 Yes；"
         "若只有口號或願景而缺乏支持，判 No。\n"
@@ -421,6 +440,15 @@ def decode_response_json(response):
         ) from exc
 
 
+def raise_for_status_with_body(response):
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        raise ModelResponseError(
+            f"HTTP {response.status_code} from model API. Body: {response.text[:2000]}"
+        ) from exc
+
+
 def shorten_error(exc):
     message = str(exc)
     return message if len(message) <= 2000 else message[:2000] + "...[truncated]"
@@ -428,15 +456,26 @@ def shorten_error(exc):
 
 @retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=4, max=60), reraise=True)
 def predict_rag_with_retry(row, base64_image, context_str, args):
+    prompt = build_prompt(row, context_str)
     payload = {
         "model": args.model,
-        "messages": [{"role": "user", "content": build_prompt(row, context_str)}],
-        "images": [base64_image],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
+                    },
+                ],
+            }
+        ],
         "temperature": args.temperature,
     }
 
     response = requests.post(args.api_url, json=payload, timeout=args.timeout)
-    response.raise_for_status()
+    raise_for_status_with_body(response)
     res_json = decode_response_json(response)
 
     if "choices" not in res_json:
