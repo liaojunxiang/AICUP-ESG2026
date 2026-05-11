@@ -67,29 +67,49 @@ print("正在載入資料集...")
 train_data = load_jsonl(TRAIN_PATH)
 
 # 1. 設定 TextGrad 反向傳播引擎 (處理文字反饋與優化)
-backward_engine = ChatOpenAI(model_string=MODEL_ID, client=None)
+# 這裡依照您的需求，將 backward_engine 換成 text-embedding-nomic-embed-text-v1.5
+# 這樣在執行 backward() 或 optimizer.step() 時，就會用這個純文字模型去撰寫 Prompt
+backward_engine = ChatOpenAI(model_string="qwen3.5-27b-claude-4.6-opus-distilled-mlx", client=None)
 tg.set_backward_engine(backward_engine, override=True)
 
-# 2. 初始化我們自訂的視覺引擎 (處理圖片推論)
+# 2. 初始化我們自訂的視覺引擎 (處理圖片推論，依舊使用原本的 Qwen VLM)
 vision_engine = LMStudioVisionEngine(model_id=MODEL_ID, base_url=API_BASE_URL)
 
-# 3. 初始化 Prompt 變數
-initial_system_prompt = "請觀察圖片，判斷文件中是否有具體的 ESG 承諾。請只回答 'Yes' 或 'No'。"
+# 3. 初始化 Prompt 變數 (改為要求嚴格的 JSON 輸出)
+initial_system_prompt = """你是一位專業的 ESG 承諾分析專家。請觀察圖片，判斷文件中的 ESG 承諾，並「嚴格」以 JSON 格式輸出結果。
+JSON 必須包含以下四個鍵值：
+- "task1_commitment": "Yes" 或 "No" (是否有具體承諾)
+- "task2_evidence": "Yes" 或 "No" (是否有具體證據)
+- "task3_clarity": "Clear" 或 "Unclear" (描述是否清晰)
+- "task4_timing": 填寫具體時間選項 (如 "more_than_5_years", "between_2_and_5_years" 等)
+
+警告：請直接輸出 JSON 字串，不要包含任何 Markdown 格式(如 ```json)、不要包含 <think> 標籤，也不要包含任何推理與解釋文字。"""
+
 prompt_var = tg.Variable(initial_system_prompt, role_description="系統指令", requires_grad=True)
 
 # 將自訂視覺引擎與 Prompt 綁定
 multimodal_llm = tg.BlackboxLLM(engine=vision_engine, system_prompt=prompt_var)
 optimizer = tg.TGD(parameters=[prompt_var])
 
-# 4. 訓練迭代 (跑過所有訓練集資料)
-EPOCHS = len(train_data)
+# 4. 訓練迭代 (先跑 3 筆測試)
+#EPOCHS = 3
+EPOCHS=len(train_data)
 for epoch in range(EPOCHS):
     print(f"\n========== Epoch {epoch+1}/{EPOCHS} ==========")
     train_item = train_data[epoch] 
     
     # 【關鍵改變】我們直接把「圖片的絕對路徑」當作變數傳入！
     image_var = tg.Variable(train_item["pdf_image"], role_description="圖片路徑", requires_grad=False)
-    ground_truth = tg.Variable(train_item["task1_commitment"], role_description="正確答案", requires_grad=False)
+    # 【升級】將四個子任務打包成一個預期的 JSON 字典，然後轉成字串當作標準答案
+    expected_json = {
+        "task1_commitment": train_item["task1_commitment"],
+        "task2_evidence": train_item["task2_evidence"],
+        "task3_clarity": train_item["task3_clarity"],
+        "task4_timing": train_item["task4_timing"]
+    }
+    # ensure_ascii=False 確保如果裡面有中文不會變亂碼
+    ground_truth_str = json.dumps(expected_json, ensure_ascii=False)
+    ground_truth = tg.Variable(ground_truth_str, role_description="正確的 JSON 答案", requires_grad=False)
     
     # --- 前向傳播 (Forward Pass) ---
     print("模型正在看圖思考中...")
@@ -99,15 +119,19 @@ for epoch in range(EPOCHS):
     print(f"模型回答: \n{response.value}\n")
     print(f"正確答案: {ground_truth.value}")
     
-    # --- 反向傳播與優化 (Backward Pass) ---
+# --- 反向傳播與優化 (Backward Pass) ---
     print("正在計算優化梯度...")
-    # 定義 Loss 評估邏輯
-    # 把這筆資料的正確答案，動態寫入裁判的評估指令中
-    eval_instruction = f"請評估模型的回答是否精準命中正確答案。正確答案為：'{ground_truth.value}'。如果不一致或包含太多多餘的解釋（例如要求只回答 Yes/No 卻回答了一大段），請具體指出原始 Prompt 該如何修改。"
+    
+    # 讓裁判嚴格審視「內容正確度」與「JSON 格式」
+    eval_instruction = f"""請評估模型的回答是否完全符合以下兩點：
+    1. 數值正確：回答中的四個鍵值是否與正確答案 '{ground_truth.value}' 完全一致？
+    2. 格式正確：回答是否為純淨的 JSON？如果不包含大括號、或者包含了多餘的文字（例如 <think> 過程、Markdown 的 ```json 標記、或者總結性廢話），視為嚴重錯誤。
+```json 標記、或者總結性廢話），視為嚴重錯誤。
+    
+    如果模型違反了上述任何一點，請具體指出原始 Prompt 該如何修改（例如：增加更強烈的語氣來禁止輸出 Markdown 或解釋文字），以強制模型未來只能產出完美的 JSON。"""
     
     loss_fn = tg.TextLoss(eval_instruction)
-    # 只把模型的回答遞給裁判評分
-    loss = loss_fn(response)
+    loss = loss_fn(response) 
     loss.backward()
     
     # 更新 Prompt
