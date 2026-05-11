@@ -23,9 +23,10 @@ VAL_CSV = "./data/vpesg_val_100.csv"
 IMAGE_DIR = "./data/images_db"
 API_URL = "http://192.168.11.168:1234/v1/chat/completions"
 MODEL_NAME = "qwen/qwen3.6-35b-a3b"
-EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
+EMBEDDING_MODEL_NAME = "Qwen/Qwen3-Embedding-0.6B"
+RERANKER_MODEL_NAME = "Qwen/Qwen3-Reranker-0.6B"
 CHROMA_DB_PATH = "./chroma_db"
-COLLECTION_NAME = "esg_multimodal_rag"
+COLLECTION_NAME = "esg_qwen3_embed_rerank_v1"
 RECORDS_DIR = "records"
 
 # Backward-compatible path for evaluate-only runs when --output is omitted.
@@ -151,16 +152,22 @@ def postprocess_prediction(pred):
 def init_rag(args):
     import chromadb
     import torch
-    from sentence_transformers import SentenceTransformer
+    from sentence_transformers import SentenceTransformer, CrossEncoder
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"[{now_time()}] Step 1: Loading embedding model on {device}...", flush=True)
-    embed_model = SentenceTransformer(args.embedding_model, device=device)
+    embed_model = SentenceTransformer(args.embedding_model, device=device, trust_remote_code=True)
 
     print(f"[{now_time()}] Step 2: Connecting to ChromaDB...", flush=True)
     client = chromadb.PersistentClient(path=args.chroma_db_path)
     collection = client.get_collection(name=args.collection_name)
-    return embed_model, collection
+
+    reranker = None
+    if not args.no_rerank and args.reranker_model:
+        print(f"[{now_time()}] Step 3: Loading reranker model...", flush=True)
+        reranker = CrossEncoder(args.reranker_model, device=device, trust_remote_code=True)
+
+    return embed_model, collection, reranker
 
 
 def split_esg_types(value):
@@ -175,12 +182,22 @@ def same_esg_type(left, right):
     return bool(left_types and right_types and left_types.intersection(right_types))
 
 
-def select_balanced_contexts(row, candidates, k):
+def select_balanced_contexts(row, candidates, k, max_distance=10.0, max_rank=10):
+    # Exclude candidates that are too distant or ranked too low to be reliable.
+    # Analysis showed consistency drops sharply at rank >= 6 and distance > 10.
+    filtered = [
+        c for c in candidates
+        if (c.get("distance") is None or c["distance"] <= max_distance)
+        and c["rank"] <= max_rank
+    ]
+    # Fall back to unfiltered if filtering leaves too few candidates.
+    pool = filtered if len(filtered) >= k else candidates
+
     selected = []
     selected_ids = set()
 
     def add_first(predicate):
-        for candidate in candidates:
+        for candidate in pool:
             meta = candidate["meta"]
             candidate_id = str(meta.get("id", ""))
             if candidate_id in selected_ids:
@@ -190,12 +207,19 @@ def select_balanced_contexts(row, candidates, k):
                 selected_ids.add(candidate_id)
                 return
 
+    # Slot 1: same ESG type (most semantically relevant)
     add_first(lambda meta: same_esg_type(row.get("esg_type", ""), meta.get("esg_type", "")))
+    # Slot 2: No-promise example (helps the model calibrate the No boundary)
     add_first(lambda meta: normalize_label("promise_status", meta.get("promise_status")) == "No")
-    add_first(lambda meta: normalize_label("evidence_status", meta.get("evidence_status")) in {"No", "N/A"})
-    add_first(lambda meta: normalize_label("evidence_quality", meta.get("evidence_quality")) in {"Not Clear", "N/A"})
+    # Slot 3: timeline diversity — prefer a ref whose timeline differs from "already"
+    # so the model sees non-"already" examples and doesn't default to it
+    add_first(lambda meta: normalize_label(
+        "verification_timeline", meta.get("verification_timeline")
+    ) in {"between_2_and_5_years", "more_than_5_years", "within_2_years"})
+    # Slot 4: weak-evidence example
+    add_first(lambda meta: normalize_label("evidence_quality", meta.get("evidence_quality")) in {"Not Clear", "Misleading"})
 
-    for candidate in candidates:
+    for candidate in pool:
         if len(selected) >= k:
             break
         candidate_id = str(candidate["meta"].get("id", ""))
@@ -216,20 +240,36 @@ def format_context(candidate):
             "verification_timeline", meta.get("verification_timeline")
         ),
     }
+    # summary is stored in metadata (doc field is now original_data for query alignment)
+    summary_text = meta.get("summary") or candidate["doc"]
     return (
         "--- 歷史案例參考 ---\n"
         f"案例ID：{meta.get('id', '')}\n"
         f"公司：{meta.get('company', '')}\n"
         f"ESG主題：{meta.get('esg_type', '')}\n"
         f"標準答案：{json.dumps(labels, ensure_ascii=False)}\n"
-        f"分析摘要：{candidate['doc']}\n"
+        f"分析摘要：{summary_text}\n"
         f"承諾文字：{meta.get('promise_string', '')}\n"
         f"證據文字：{meta.get('evidence_string', '')}"
     )
 
 
-def get_rag_context(row, embed_model, collection, k=4, candidate_k=12):
-    query_vec = embed_model.encode([row["data"]]).tolist()
+def _encode_query(embed_model, text):
+    """Encode query with task instruction when the model supports prompt_name."""
+    try:
+        return embed_model.encode(
+            [text], prompt_name="query", normalize_embeddings=True
+        ).tolist()
+    except (TypeError, KeyError):
+        return embed_model.encode([text], normalize_embeddings=True).tolist()
+
+
+def get_rag_context(
+    row, embed_model, collection, reranker=None,
+    k=4, candidate_k=50, reranker_k=15,
+    max_distance=None, max_rank=50,
+):
+    query_vec = _encode_query(embed_model, row["data"])
     results = collection.query(query_embeddings=query_vec, n_results=max(k, candidate_k))
 
     candidates = []
@@ -246,7 +286,30 @@ def get_rag_context(row, embed_model, collection, k=4, candidate_k=12):
             }
         )
 
-    selected = select_balanced_contexts(row, candidates, k)
+    if reranker is not None and candidates:
+        pairs = [(row["data"], c["doc"]) for c in candidates]
+        scores = reranker.predict(pairs, show_progress_bar=False)
+        ranked = sorted(zip(scores, candidates), key=lambda x: float(x[0]), reverse=True)
+        # Update rank field to reflect reranker order, then trim to reranker_k
+        candidates = []
+        for new_rank, (score, cand) in enumerate(ranked[:reranker_k], start=1):
+            cand = dict(cand)
+            cand["rerank"] = new_rank
+            cand["rerank_score"] = float(score)
+            candidates.append(cand)
+        # After reranking, relax distance/rank filters so balanced selection
+        # works on the already-quality-filtered pool.
+        effective_max_dist = None
+        effective_max_rank = reranker_k
+    else:
+        effective_max_dist = max_distance
+        effective_max_rank = max_rank
+
+    selected = select_balanced_contexts(
+        row, candidates, k,
+        max_distance=effective_max_dist,
+        max_rank=effective_max_rank,
+    )
     contexts = [format_context(candidate) for candidate in selected]
     raw_contexts = []
     for candidate in selected:
@@ -264,7 +327,10 @@ def get_rag_context(row, embed_model, collection, k=4, candidate_k=12):
                 "verification_timeline": normalize_label(
                     "verification_timeline", meta.get("verification_timeline")
                 ),
-                "summary": candidate["doc"],
+                # summary stored in metadata after v2 rebuild; doc is now original_data
+                "summary": meta.get("summary") or candidate["doc"],
+                "rerank": candidate.get("rerank"),
+                "rerank_score": candidate.get("rerank_score"),
             }
         )
     return "\n\n".join(contexts), raw_contexts
@@ -272,53 +338,44 @@ def get_rag_context(row, embed_model, collection, k=4, candidate_k=12):
 
 def build_prompt(row, context_str):
     return (
-        "你是一位 ESG 競賽評審專家。隨附圖片是當前 ESG 報告頁面，"
-        "請根據當前文本、圖片內容與歷史案例，完成四項子任務。\n\n"
+        "隨附圖片是當前 ESG 報告頁面，請根據文本、圖片與歷史案例完成四項子任務。\n\n"
         "【歷史參考案例 (RAG Context)】\n"
         f"{context_str}\n\n"
-        "重要：歷史案例只能作為判斷尺度，不能直接複製其答案；"
-        "請優先根據當前文本與圖片判斷。\n\n"
+        "重要：歷史案例提供判斷尺度與邊界案例示範，不可直接複製其標籤；"
+        "特別注意其中 promise_status=No 的案例，仔細比對其文本特徵。\n\n"
         "【當前任務資料】\n"
         f"- 公司：{row['company']}\n"
         f"- ESG 主題：{row.get('esg_type', '')}\n"
         f"- 待分析文本：{row['data']}\n\n"
-        "【判斷規則】\n"
-        "1. promise_status：先判斷文本是否有可抽取的 ESG 承諾語意。"
-        "若文本表達目的、責任、承諾、管理方針、持續行動、規劃、期望、"
-        "具體目標或未來/持續改善義務，且連到明確對象、行動、制度、需求或改善方向，判 Yes。"
-        "若只有歷史成果、已取得認證、已完成結案、統計數據、合規揭露、內控/治理架構存在、"
-        "新聞事件或一般活動描述，沒有後續承諾或改善義務，判 No。"
-        "注意：漂綠風險不等於 promise_status 為 No；若有承諾但證據空泛、誇大或難驗證，"
-        "promise_status 仍可為 Yes，並在 evidence_quality 判 Not Clear 或 Misleading。\n"
-        "   任務一正例："
-        "「為達成風險治理目標，推動風險管理機制」、"
-        "「規劃員工發展計畫，期能強化員工專業技能」、"
-        "「期望透過平台滿足弱勢族群保障需求」、"
-        "「回應 SDGs 之承諾與行動，檢視永續策略進展」皆判 Yes。\n"
-        "   任務一反例："
-        "「2024 年申訴案件均已結案」、"
-        "「已取得綠建築認證並揭露使用率」、"
-        "「將永續資訊納入內控制度以確保報導完整」、"
-        "「ESG 成為公司努力方向」但未說明具體行動，皆判 No。\n"
-        "2. 四項任務有明確依賴關係：先判 promise_status。若 promise_status 為 No，"
-        "代表沒有可評估承諾，其他三欄必須都是 N/A，不要再推論證據、品質或時程。"
-        "若 promise_status 為 Yes，則 evidence_status 與 verification_timeline 原則上要繼續判斷；"
-        "不要因為承諾有漂綠風險或證據不足就把後三欄全部判 N/A。"
-        "此時 evidence_status 可為 Yes 或 No；只有 evidence_status 為 No 時，"
-        "evidence_quality 才應為 N/A。\n"
-        "3. evidence_status：在 promise_status 為 Yes 時，若文本或圖片提供執行計畫、"
-        "制度、量化數據、標準、第三方驗證、已完成紀錄或具體做法，判 Yes；"
-        "若只有口號或願景而缺乏支持，判 No。\n"
-        "4. evidence_quality：只有 evidence_status 為 Yes 時才分類。"
-        "指標、時程、範圍、數據或標準明確者判 Clear；語意模糊、難驗證或過度寬泛者判 Not Clear；"
-        "若有誇大、矛盾或可能誤導，判 Misleading。evidence_status 為 No 或 N/A 時必須為 N/A。\n"
-        "5. verification_timeline：promise_status 為 No 時必須為 N/A。"
-        "已導入、已執行、已取得、2024 年成果或既有制度判 already；"
-        "明確 1-2 年內期限才判 within_2_years；2025-2028 或約 2-5 年計畫判 between_2_and_5_years；"
-        "2030、2050、長期淨零或超過 5 年目標判 more_than_5_years。"
-        "不確定時不要過度使用 within_2_years。\n\n"
-        "【輸出要求】\n"
-        "只輸出 JSON，不要輸出解釋文字、Markdown 或 <think>。格式如下：\n"
+        "【思考流程】請在 <think> 中嚴格按以下 5 步依序推理，每步得出結論後鎖定，不得回頭修改：\n"
+        "Step 0｜承諾主體鑑別：文本的主詞是誰？動詞是承諾/規劃/期望，還是已完成/已揭露？"
+        "若是已完成事實、歷史數據、制度架構說明、重大主題鑑別流程揭露，主體為「過去行為」→ 直接鎖定 promise=No，跳至 Step 4。\n"
+        "Step 1｜promise_status：有無具體承諾語意（主體明確 + 未來行動動詞 + 連接對象/目標）？"
+        "→ 鎖定 Yes 或 No。\n"
+        "Step 2｜evidence_status（僅 promise=Yes 時執行）：圖片或文本中是否有執行計畫、量化數據、"
+        "制度細節、第三方驗證來支持該承諾？→ 鎖定 Yes 或 No。\n"
+        "Step 3｜evidence_quality（僅 evidence=Yes 時執行）：佐證的指標、時程、範圍是否清晰可驗證？"
+        "→ 鎖定 Clear / Not Clear / Misleading。\n"
+        "Step 4｜verification_timeline（promise=No 時必為 N/A）：\n"
+        "  · already：承諾行動已在報告期內（通常 2024 年）完成或持續運作中的既有機制。\n"
+        "  · within_2_years：文本明確提及「2025 年將…」「預計明年…」等尚未執行但短期計畫。\n"
+        "  · between_2_and_5_years：明確提及 2026–2028 或「2–5 年內」期程。\n"
+        "  · more_than_5_years：2030、2050 或「5 年以上」長期目標。\n"
+        "  ⚠ 關鍵區分：「每年持續推動/鑑別/檢視」等循環機制 → already；"
+        "「2025 年將首次導入/新設/啟動」等尚未發生 → within_2_years。\n"
+        "  ⚠ 不確定時優先考慮 already 或 between_2_and_5_years，避免濫用 within_2_years。\n\n"
+        "【promise_status 判斷邊界】\n"
+        "  Yes 正例：「為達成目標，推動…機制」「規劃員工發展計畫，期能強化…」"
+        "「期望透過…滿足…需求」「回應 SDGs 承諾，檢視永續策略進展」\n"
+        "  No 反例：「2024 年申訴案件均已結案」「已取得綠建築認證」"
+        "「將永續資訊納入內控制度以確保報導完整」"
+        "「每年執行重大主題鑑別流程，識別利害關係人關注議題」（純流程揭露，無後續承諾）"
+        "「ESG 成為公司努力方向」但無具體行動說明\n"
+        "  注意：漂綠風險不等於 promise=No；若有承諾但佐證空泛，"
+        "promise=Yes 且 evidence_quality=Not Clear 或 Misleading。\n\n"
+        "【依賴關係】promise=No → 其餘三欄全為 N/A，立刻停止。"
+        "promise=Yes 且 evidence=No → evidence_quality 為 N/A，但 verification_timeline 仍需判斷。\n\n"
+        "【輸出要求】思考結束後，只輸出以下 JSON，不輸出任何其他文字：\n"
         "{\n"
         '  "promise_status": "Yes/No",\n'
         '  "evidence_status": "Yes/No/N/A",\n'
@@ -461,6 +518,15 @@ def predict_rag_with_retry(row, base64_image, context_str, args):
         "model": args.model,
         "messages": [
             {
+                "role": "system",
+                "content": (
+                    "你是 ESG 競賽評審專家。你可以在 <think> 中推理，"
+                    "但推理必須按照提示中的【思考流程】步驟 0→1→2→3→4 依序走完，"
+                    "每步得出結論後即鎖定，不得回頭修改。"
+                    "最終只輸出一個 JSON 物件，不輸出任何其他文字。"
+                ),
+            },
+            {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt},
@@ -469,7 +535,7 @@ def predict_rag_with_retry(row, base64_image, context_str, args):
                         "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
                     },
                 ],
-            }
+            },
         ],
         "temperature": args.temperature,
     }
@@ -690,6 +756,9 @@ def parse_args():
     parser.add_argument("--api-url", default=API_URL)
     parser.add_argument("--model", default=MODEL_NAME)
     parser.add_argument("--embedding-model", default=EMBEDDING_MODEL_NAME)
+    parser.add_argument("--reranker-model", default=RERANKER_MODEL_NAME)
+    parser.add_argument("--no-rerank", action="store_true",
+                        help="Disable reranker; fall back to distance/rank-based balanced selection.")
     parser.add_argument("--chroma-db-path", default=CHROMA_DB_PATH)
     parser.add_argument("--collection-name", default=COLLECTION_NAME)
     parser.add_argument("--records-dir", default=RECORDS_DIR)
@@ -701,7 +770,14 @@ def parse_args():
     parser.add_argument("--evaluate-only", action="store_true")
     parser.add_argument("--evaluate", action="store_true")
     parser.add_argument("--k", type=int, default=4)
-    parser.add_argument("--candidate-k", type=int, default=12)
+    parser.add_argument("--candidate-k", type=int, default=50,
+                        help="Number of ANN candidates to retrieve before reranking.")
+    parser.add_argument("--reranker-k", type=int, default=15,
+                        help="Top-k to keep after reranking, fed into balanced selection.")
+    parser.add_argument("--max-dist", type=float, default=None,
+                        help="Distance threshold for balanced selection (unused when reranker is active).")
+    parser.add_argument("--max-rank", type=int, default=50,
+                        help="Rank ceiling for balanced selection (set to reranker-k automatically when reranker is active).")
     parser.add_argument("--temperature", type=float, default=0.01)
     parser.add_argument("--timeout", type=int, default=240)
     parser.add_argument("--max-rows", type=int, default=None)
@@ -732,7 +808,7 @@ def run_predictions(args, output_path, processed_ids):
     if args.max_rows is not None:
         val_df = val_df.head(args.max_rows)
 
-    embed_model, collection = init_rag(args)
+    embed_model, collection, reranker = init_rag(args)
     print(
         f"[{now_time()}] Writing predictions to {output_path}. "
         f"Already processed: {len(processed_ids)}",
@@ -759,8 +835,12 @@ def run_predictions(args, output_path, processed_ids):
                     row,
                     embed_model,
                     collection,
+                    reranker=reranker,
                     k=args.k,
                     candidate_k=args.candidate_k,
+                    reranker_k=args.reranker_k,
+                    max_distance=args.max_dist,
+                    max_rank=args.max_rank,
                 )
                 pred = predict_rag_with_retry(row, base64_img, context_str, args)
                 pred["id"] = row_id

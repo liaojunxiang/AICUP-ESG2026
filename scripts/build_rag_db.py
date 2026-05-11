@@ -19,17 +19,17 @@ os.chdir(PROJECT_ROOT)
 TRAIN_CSV = 'data/vpesg_train_900.csv'
 PDF_DIR = 'PDF_cut/'
 IMAGE_DB_DIR = 'images_db/'
-API_URL = 'http://192.168.0.215:1234/v1/chat/completions'
-MODEL_NAME = 'qwen3.6-35b-a3b'
-EMBEDDING_MODEL_NAME = 'paraphrase-multilingual-MiniLM-L12-v2'
+API_URL = "http://192.168.11.168:1234/v1/chat/completions"
+MODEL_NAME = "qwen/qwen3.6-35b-a3b"
+EMBEDDING_MODEL_NAME = 'Qwen/Qwen3-Embedding-0.6B'
 CHROMA_DB_PATH = './chroma_db'
-COLLECTION_NAME = 'esg_multimodal_rag'
+COLLECTION_NAME = 'esg_qwen3_embed_rerank_v1'
 CACHE_FILE = 'rag_summaries_cache.jsonl'
 
 # --- Initialize Embedding Model ---
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Loading embedding model on {device}...")
-embed_model = SentenceTransformer(EMBEDDING_MODEL_NAME, device=device)
+embed_model = SentenceTransformer(EMBEDDING_MODEL_NAME, device=device, trust_remote_code=True)
 
 # --- Functions ---
 
@@ -103,8 +103,19 @@ def generate_analytical_summary_with_retry(row, base64_image):
         return f"Error: {e}"
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--rebuild-db-only', action='store_true',
+                        help='Skip LLM summarization; re-embed existing cache and rebuild ChromaDB.')
+    args = parser.parse_args()
+
     if not os.path.exists(IMAGE_DB_DIR):
         os.makedirs(IMAGE_DB_DIR)
+
+    if args.rebuild_db_only:
+        print("--rebuild-db-only: skipping LLM summarization, rebuilding ChromaDB from cache...")
+        _rebuild_chroma()
+        return
 
     df = pd.read_csv(TRAIN_CSV)
     
@@ -173,7 +184,10 @@ def main():
     # 2. Build/Update ChromaDB
     print("Initializing ChromaDB...")
     client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
-    collection = client.get_or_create_collection(name=COLLECTION_NAME)
+    # cosine metric matches Qwen3-Embedding's normalized vector space
+    collection = client.get_or_create_collection(
+        name=COLLECTION_NAME, metadata={"hnsw:space": "cosine"}
+    )
 
     print("Embedding and Storing in ChromaDB...")
     all_data = []
@@ -190,15 +204,20 @@ def main():
     for i in range(0, len(all_data), batch_size):
         batch = all_data[i : i + batch_size]
         ids = [item['id'] for item in batch]
-        documents = [item['summary'] for item in batch]
+        # Index original_data as the document so query (row["data"]) and
+        # indexed text share the same domain, eliminating the summary/query mismatch.
+        documents = [item['original_data'] for item in batch]
         metadatas = []
         for item in batch:
-            m = {k: v for k, v in item.items() if k != 'summary'}
+            # Keep summary in metadata so rag_evaluator can render it in the LLM prompt.
+            m = {k: v for k, v in item.items() if k != 'original_data'}
             m = {k: str(v) if v is not None else "" for k, v in m.items()}
             metadatas.append(m)
-        
-        embeddings = embed_model.encode(documents).tolist()
-        
+
+        embeddings = embed_model.encode(
+            documents, batch_size=16, normalize_embeddings=True, show_progress_bar=False
+        ).tolist()
+
         collection.upsert(
             ids=ids,
             documents=documents,
@@ -208,6 +227,52 @@ def main():
         print(f"Stored batch {i // batch_size + 1}")
 
     print(f"RAG Database updated successfully. Current total entries: {collection.count()}")
+
+
+def _rebuild_chroma():
+    """Re-embed from cache and rebuild ChromaDB without any LLM calls."""
+    all_data = []
+    with open(CACHE_FILE, 'r', encoding='utf-8') as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+                if "Error:" not in d.get("summary", "") and d.get("original_data"):
+                    all_data.append(d)
+            except:
+                continue
+    print(f"Loaded {len(all_data)} entries from cache.")
+
+    client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
+    # Drop old collection if it exists to start fresh with new embedding space.
+    try:
+        client.delete_collection(name=COLLECTION_NAME)
+        print(f"Dropped existing collection '{COLLECTION_NAME}'.")
+    except Exception:
+        pass
+    collection = client.get_or_create_collection(
+        name=COLLECTION_NAME, metadata={"hnsw:space": "cosine"}
+    )
+
+    batch_size = 50
+    for i in range(0, len(all_data), batch_size):
+        batch = all_data[i : i + batch_size]
+        ids = [item['id'] for item in batch]
+        documents = [item['original_data'] for item in batch]
+        metadatas = []
+        for item in batch:
+            m = {k: v for k, v in item.items() if k != 'original_data'}
+            m = {k: str(v) if v is not None else "" for k, v in m.items()}
+            metadatas.append(m)
+
+        embeddings = embed_model.encode(
+            documents, batch_size=16, normalize_embeddings=True, show_progress_bar=False
+        ).tolist()
+
+        collection.upsert(ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas)
+        print(f"Stored batch {i // batch_size + 1}/{(len(all_data) + batch_size - 1) // batch_size}")
+
+    print(f"Rebuild complete. Total entries: {collection.count()}")
+
 
 if __name__ == "__main__":
     main()
