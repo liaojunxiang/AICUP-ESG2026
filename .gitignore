@@ -40,3 +40,8 @@ records/smoke_*.txt
 !scripts/
 !scripts/*.py
 !scripts/*.html
+*.png
+*.jsonl
+*.csv
+
+

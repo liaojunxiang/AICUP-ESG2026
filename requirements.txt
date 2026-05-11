@@ -1,9 +1,23 @@
-pandas
-PyMuPDF
-requests
-tqdm
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+# LLM 框架與提示工程
+dspy-ai
+instructor
+textgrad
+openai<2.0.0
+jiter<0.9
+litellm
+
+# 向量資料庫與模型
 chromadb
 sentence-transformers
 torch
-tenacity
+torchvision
+
+# 資料處理與工具
+pandas
+PyMuPDF
+requests
 scikit-learn
+tenacity
+tqdm
