@@ -139,16 +139,24 @@ for epoch in range(EPOCHS):
     loss.backward()
     
     # 更新 Prompt
-    optimizer.step()
-    # 【非常重要】清空此輪的梯度紀錄，否則歷史記錄會不斷堆疊導致 Token 爆炸！
-    optimizer.zero_grad()
+    try:
+        optimizer.step()
+        
+        print(f"✨ 自動更新後的 Prompt: \n{prompt_var.value}")
+        
+        # 每輪更新後，即時覆蓋儲存到資料夾中
+        prompt_path = os.path.join(PROMPT_DIR, "latest_prompt.txt")
+        with open(prompt_path, "w", encoding="utf-8") as f:
+            f.write(prompt_var.value)
+
+    except Exception as e:
+        print(f"⚠️ 優化器在此輪更新失敗 (模型產生了無效的修改建議)。略過此筆，繼續下一筆！錯誤訊息: {e}")
+        # 在發生錯誤時，略過這輪更新，直接進行下一輪的圖片
     
-    print(f"✨ 自動更新後的 Prompt: \n{prompt_var.value}")
-    
-    # 每輪更新後，即時覆蓋儲存到資料夾中
-    prompt_path = os.path.join(PROMPT_DIR, "latest_prompt.txt")
-    with open(prompt_path, "w", encoding="utf-8") as f:
-        f.write(prompt_var.value)
+    finally:
+        # 【非常重要】清空此輪的梯度紀錄，否則歷史記錄會不斷堆疊導致 Token 爆炸！
+        # 放在 finally 中確保無論成功或失敗都會清空
+        optimizer.zero_grad()
 
 # ================= 訓練結束儲存 =================
 print("\n🎉 所有訓練集已執行完畢！")
