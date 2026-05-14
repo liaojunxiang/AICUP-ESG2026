@@ -7,7 +7,7 @@ from textgrad.engine.openai import ChatOpenAI
 
 # ================= 配置區 =================
 API_BASE_URL = "http://192.168.0.215:1234/v1"
-MODEL_ID = "qwen3.6-35b-a3b-ud-mlx"
+MODEL_ID = "qwen3.6-35b-a3b"
 
 # 設定純文字用的環境變數 (供 TextGrad 的 Backward Engine 使用)
 os.environ["OPENAI_BASE_URL"] = API_BASE_URL
@@ -69,14 +69,25 @@ train_data = load_jsonl(TRAIN_PATH)
 # 1. 設定 TextGrad 反向傳播引擎 (處理文字反饋與優化)
 # 這裡依照您的需求，將 backward_engine 換成 text-embedding-nomic-embed-text-v1.5
 # 這樣在執行 backward() 或 optimizer.step() 時，就會用這個純文字模型去撰寫 Prompt
-backward_engine = ChatOpenAI(model_string="qwen3.5-27b-claude-4.6-opus-distilled-mlx", client=None)
+backward_engine = ChatOpenAI(model_string="qwen3.6-35b-a3b", client=None)
 tg.set_backward_engine(backward_engine, override=True)
 
 # 2. 初始化我們自訂的視覺引擎 (處理圖片推論，依舊使用原本的 Qwen VLM)
 vision_engine = LMStudioVisionEngine(model_id=MODEL_ID, base_url=API_BASE_URL)
 
-# 3. 初始化 Prompt 變數 (改為要求嚴格的 JSON 輸出)
-initial_system_prompt = """你是一位專業的 ESG 承諾分析專家。請觀察圖片，判斷文件中的 ESG 承諾，並「嚴格」以 JSON 格式輸出結果。
+# 建立 Prompt 儲存資料夾
+PROMPT_DIR = "vlm_prompt"
+os.makedirs(PROMPT_DIR, exist_ok=True)
+latest_prompt_path = os.path.join(PROMPT_DIR, "latest_prompt.txt")
+
+# 3. 初始化 Prompt 變數 (讀取最新的紀錄或使用預設)
+if os.path.exists(latest_prompt_path):
+    print("\n✅ 找到先前的訓練紀錄，載入最新的 Prompt 繼續訓練！")
+    with open(latest_prompt_path, "r", encoding="utf-8") as f:
+        initial_system_prompt = f.read()
+else:
+    print("\n找不到先前的紀錄，使用預設 Prompt。")
+    initial_system_prompt = """你是一位專業的 ESG 承諾分析專家。請觀察圖片，判斷文件中的 ESG 承諾，並「嚴格」以 JSON 格式輸出結果。
 JSON 必須包含以下四個鍵值：
 - "task1_commitment": "Yes" 或 "No" (是否有具體承諾)
 - "task2_evidence": "Yes" 或 "No" (是否有具體證據)
@@ -91,16 +102,16 @@ prompt_var = tg.Variable(initial_system_prompt, role_description="系統指令",
 multimodal_llm = tg.BlackboxLLM(engine=vision_engine, system_prompt=prompt_var)
 optimizer = tg.TGD(parameters=[prompt_var])
 
-# 建立 Prompt 儲存資料夾
-PROMPT_DIR = "vlm_prompt"
-os.makedirs(PROMPT_DIR, exist_ok=True)
+# 4. 訓練迭代 (從第 59 筆開始繼續訓練)
+START_INDEX = 166  # Python 陣列從 0 開始，58 代表第 59 筆資料
+train_data_subset = train_data[START_INDEX:]
+EPOCHS = len(train_data_subset)
+total_data_length = len(train_data)
 
-# 4. 訓練迭代 (先跑 3 筆測試)
-#EPOCHS = 3
-EPOCHS=len(train_data)
 for epoch in range(EPOCHS):
-    print(f"\n========== Epoch {epoch+1}/{EPOCHS} ==========")
-    train_item = train_data[epoch] 
+    real_epoch_number = START_INDEX + epoch + 1
+    print(f"\n========== Epoch {real_epoch_number}/{total_data_length} ==========")
+    train_item = train_data_subset[epoch] 
     
     # 【關鍵改變】我們直接把「圖片的絕對路徑」當作變數傳入！
     image_var = tg.Variable(train_item["pdf_image"], role_description="圖片路徑", requires_grad=False)
@@ -117,10 +128,17 @@ for epoch in range(EPOCHS):
     
     # --- 前向傳播 (Forward Pass) ---
     print("模型正在看圖思考中...")
-    response = multimodal_llm(image_var) 
-    # (此時系統會自動把 prompt_var 和 image_var 合併，交給我們自訂的引擎處理)
-    
-    print(f"模型回答: \n{response.value}\n")
+    try:
+        response = multimodal_llm(image_var) 
+        # (此時系統會自動把 prompt_var 和 image_var 合併，交給我們自訂的引擎處理)
+        print(f"模型回答: \n{response.value}\n")
+    except requests.exceptions.ConnectionError as e:
+        print(f"⚠️ LM Studio 連線中斷 (可能是模型 OOM 或圖片過大)。略過此筆圖片，繼續下一筆！")
+        continue # 直接跳到下一個迴圈
+    except Exception as e:
+        print(f"⚠️ 前向傳播遭遇未知錯誤: {e}。略過此筆！")
+        continue
+
     print(f"正確答案: {ground_truth.value}")
     
 # --- 反向傳播與優化 (Backward Pass) ---
