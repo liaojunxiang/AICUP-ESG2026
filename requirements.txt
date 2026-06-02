@@ -1,5 +1,9 @@
 --extra-index-url https://download.pytorch.org/whl/cu128
 
+# PyTorch (CUDA 12.8) — cu128 版本與系統 CUDA 12.8 對應
+# torch==2.7.1+cu128
+# torchvision==0.22.1+cu128
+
 # LLM 框架與提示工程
 dspy-ai
 instructor
@@ -21,3 +25,11 @@ requests
 scikit-learn
 tenacity
 tqdm
+
+# LoRA 訓練 (qwen_LoRA_test1.py)
+transformers>=4.45.0
+peft>=0.13.0
+trl>=0.12.0
+bitsandbytes>=0.43.0
+datasets>=2.20.0
+accelerate>=0.34.0

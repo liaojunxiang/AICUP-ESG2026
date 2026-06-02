@@ -29,14 +29,15 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "sk-ccac6c532f7b40afa3b3feeb638
 
 INPUT_FILE = PROJECT_ROOT / "data" / "Vlm_test100.jsonl"
 OUTPUT_FILE = PROJECT_ROOT / "data" / "Vlm_test100_predictions.jsonl"
+ANSWER_FILE = PROJECT_ROOT / "data" / "answer.jsonl"
 
 IMAGE_FIELD = "pdf_image"
 LABEL_FIELD = "task1_commitment"
 
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 REQUEST_SLEEP = float(os.getenv("REQUEST_SLEEP", "0.5"))
-REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "180"))
-MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "12000"))
+REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "420"))
+MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "18000"))
 CLASSIFY_MAX_OUTPUT_TOKENS = int(os.getenv("CLASSIFY_MAX_OUTPUT_TOKENS", "1024"))
 DEFAULT_ON_ERROR = os.getenv("DEFAULT_ON_ERROR", "")
 VISION_UNSUPPORTED_MARKERS = (
@@ -56,10 +57,22 @@ MAX_IMAGE_SIDE = int(os.getenv("MAX_IMAGE_SIDE", "1800"))
 # ==========================================
 # 2. Prompts
 # ==========================================
-VISION_SYSTEM_PROMPT = """你是一個有用的視覺助理。
-請仔細閱讀圖片中的內容，並將你所看到的文字、圖表或任何資訊完整地提取與描述出來。"""
+VISION_SYSTEM_PROMPT = """你是一個 ESG 報告書視覺補充分析助理。
+你會收到一段已擷取的文字內容，以及對應的報告書圖片。
+你的任務：找出圖片中視覺上特別突出、或文字未完整呈現的 ESG 承諾相關資訊。
+重要：只報告圖片中確實可見的文字與內容，不要推斷或補充圖片未顯示的訊息。"""
 
-VISION_USER_PROMPT = "請告訴我你在這張圖片中看到了什麼內容與文字。"
+VISION_USER_PROMPT_TEMPLATE = """以下是這頁報告書已擷取的文字：
+
+{data_text}
+
+請仔細觀察圖片，補充以下資訊：
+1. 圖片中是否有文字版本未完整呈現的內容（如加框的目標聲明、粗體承諾、時間軸圖表）
+2. 視覺上特別突出的承諾數字、目標年份、行動計畫（有底色/框線/標題標示者）
+3. 任何與「企業 ESG 承諾或目標」相關但文字段落未提及的視覺元素
+
+只描述圖片中實際看到的內容，不要推斷圖片以外的資訊。
+若圖片與文字高度重疊，簡述確認即可，不需重複文字內容。"""
 
 CLASSIFY_SYSTEM_PROMPT = """你是一位嚴謹的 ESG 永續報告書標註審核員。
 你的任務是 task1_commitment 二分類：閱讀擷取的 ESG 報告書內容，判斷報告中是否出現「企業自身的 ESG 承諾」。
@@ -68,24 +81,37 @@ CLASSIFY_SYSTEM_PROMPT = """你是一位嚴謹的 ESG 永續報告書標註審�
 
 回答 Yes：
 - 內容中只要出現企業自身提出、採納或正式承諾的 ESG 目標、政策承諾、行動計畫、改善方案、投資方案、管理制度或長期方向，即可判 Yes。
-- 承諾可以是未來目標，也可以是已納入制度且會持續執行的承諾。
-- 常見訊號包含：承諾、目標、預計、將、規劃、訂定、推動、達成、致力達成、淨零、減量、再生能源、RE100、SBTi、2050、2030、預計每年減排/節電、投入資源以改善 ESG 議題。
+- 承諾可以是未來目標，也可以是已納入制度且會持續執行的承諾；已建立並持續運行的 ESG 管理方案、行動計畫、稽核機制，即算承諾，不需再強調「未來將如何」。
+- 常見訊號包含：承諾、目標、預計、將、規劃、訂定、推動、達成、致力、致力達成、持續推動、長期投入、以...為目標、確保、遵循...精神進行改善、淨零、減量、再生能源、RE100、SBTi、2050、2030、預計每年減排/節電、投入資源以改善 ESG 議題。
 - 不要求同時具備時間、量化數字與完整證據；task1 重點是否存在可辨識的承諾或目標。
 
 回答 No：
 - 只有過去績效、歷史統計、排放數據、獎項、排名、組織架構、利害關係人分析、法規遵循、風險描述、教育訓練紀錄、公益活動回顧，而沒有企業自身可辨識的承諾、目標、政策或行動計畫。
 - 只有空泛口號，例如「重視永續」、「善盡責任」、「共創未來」。
-- 只提到政府、國際組織、同業或外部單位的承諾。
+- 只提到政府、國際組織、同業或外部單位的承諾，主體不是本報告之主公司。
+- 純業務績效指標不算 ESG 承諾，例如：客戶滿意度目標、申訴處理率、客訴回覆時效、員工行為準則簽署率、法規合規教育訓練受訓率，除非明確連結至 ESG 議題改善。
+- 僅描述治理委員會的組成與職責架構（如設立永續委員會），而無具體的 ESG 目標承諾或行動計畫。
 - 資訊不足或看不出承諾，判 No。
 
 判斷策略：
-1. 先確認承諾主體是否為該企業或「本公司」。
-2. 若同時有歷史成果與承諾/目標，只要承諾明確，判 Yes。
+1. 先確認承諾主體是否為本報告的主企業（而非其他公司、政府或外部機構）。
+2. 確認承諾議題是否屬於 ESG 核心範疇（如：溫室氣體減量、再生能源、水資源、廢棄物管理、人權、多元共融、供應鏈永續、社區投入、反貪腐政策），而非純粹的業務效率或法規合規指標。
+3. 若同時有歷史成果與承諾/目標，只要承諾明確，判 Yes。
+4. 若看到已訂定並執行中的 ESG 管理方案或行動計畫，即視為持續性承諾，判 Yes。
+5. 【文字內容】的可信度高於【圖片視覺補充】；若承諾訊號僅出現在圖片補充且文字完全未提及，需審慎確認，避免圖片萃取誤判。
 
 輸出規則：
 只能輸出 Yes 或 No，不要輸出任何解釋、標點、Markdown 或 JSON。"""
 
-CLASSIFY_USER_PROMPT_TEMPLATE = "以下是從 ESG 報告書圖片擷取出來的內容描述：\n\n{extracted_text}\n\n請根據上述內容，判斷 task1_commitment。只能回答 Yes 或 No。"
+CLASSIFY_USER_PROMPT_TEMPLATE = """以下是從 ESG 報告書擷取的完整資訊：
+
+【文字內容】（可信度較高）
+{data_text}
+
+【圖片視覺補充內容】（輔助參考，需審慎判斷）
+{vision_supplement}
+
+請根據以上兩個來源，判斷 task1_commitment。只能回答 Yes 或 No。"""
 
 
 # ==========================================
@@ -177,14 +203,16 @@ def extract_message_content(message: dict) -> str:
 
 def predict_pipeline(
     image_path_value: str,
+    data_text: str,
     default_on_error: str,
-) -> tuple[str, str | None, str | None, str | None]:
+) -> tuple[str, str | None, str | None, str | None, str | None]:
     image_path = resolve_path(image_path_value)
     data_url = image_to_data_url(image_path)
     last_error = None
     extracted_text = ""
 
-    # 步驟 1: 使用 qwen 讀取圖片內容
+    # 步驟 1: 使用 qwen 以 data 文字為錨點，補充圖片視覺資訊
+    vision_user_msg = VISION_USER_PROMPT_TEMPLATE.format(data_text=data_text or "（無文字內容）")
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             payload = {
@@ -194,7 +222,7 @@ def predict_pipeline(
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": VISION_USER_PROMPT},
+                            {"type": "text", "text": vision_user_msg},
                             {"type": "image_url", "image_url": {"url": data_url}},
                         ],
                     },
@@ -216,12 +244,15 @@ def predict_pipeline(
             if attempt < MAX_RETRIES:
                 time.sleep(min(2**attempt, 8))
     else:
-        return default_on_error, f"Vision Parsing Failed: {last_error}", None, None
+        return default_on_error, f"Vision Parsing Failed: {last_error}", None, None, None
 
-    # 步驟 2: 把文字交給 deepseek-v4-pro 判斷
+    # 步驟 2: 把 data 文字 + 視覺補充交給 deepseek-v4-pro 判斷
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            user_msg = CLASSIFY_USER_PROMPT_TEMPLATE.format(extracted_text=extracted_text)
+            user_msg = CLASSIFY_USER_PROMPT_TEMPLATE.format(
+                data_text=data_text or "（無文字內容）",
+                vision_supplement=extracted_text,
+            )
             payload = {
                 "model": DEEPSEEK_MODEL,
                 "messages": [
@@ -250,16 +281,24 @@ def predict_pipeline(
                     "DeepSeek returned empty content "
                     f"(finish_reason={finish_reason}, message_keys={message_keys})"
                 )
-            prediction = normalize_prediction(raw_result, default_on_error)
+            # Extract thinking: prefer dedicated reasoning_content field (DeepSeek reasoner),
+            # fall back to <think>...</think> embedded in the content.
+            thinking_content = message.get("reasoning_content") or None
+            if not thinking_content:
+                think_match = re.search(r"<think>(.*?)</think>", raw_result, re.DOTALL)
+                if think_match:
+                    thinking_content = think_match.group(1).strip()
+            clean_result = re.sub(r"<think>.*?</think>\s*", "", raw_result, flags=re.DOTALL).strip()
+            prediction = normalize_prediction(clean_result or raw_result, default_on_error)
             if prediction not in ("Yes", "No"):
                 raise RuntimeError(f"DeepSeek answer was not Yes/No: {raw_result[:200]!r}")
-            return prediction, None, extracted_text, raw_result
+            return prediction, None, extracted_text, raw_result, thinking_content
         except Exception as exc:
             last_error = str(exc)
             if attempt < MAX_RETRIES:
                 time.sleep(min(2**attempt, 8))
 
-    return default_on_error, f"Classification Failed: {last_error}", extracted_text, None
+    return default_on_error, f"Classification Failed: {last_error}", extracted_text, None, None
 
 
 # ==========================================
@@ -269,6 +308,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run ESG commitment classification via two-step pipeline.")
     parser.add_argument("--input", type=Path, default=INPUT_FILE, help="Input JSONL path.")
     parser.add_argument("--output", type=Path, default=OUTPUT_FILE, help="Output JSONL path.")
+    parser.add_argument("--answer", type=Path, default=ANSWER_FILE, help="Additional answer JSONL path.")
     parser.add_argument("--limit", type=int, default=None, help="Only process the first N records.")
     parser.add_argument("--sleep", type=float, default=REQUEST_SLEEP, help="Sleep seconds between requests.")
     parser.add_argument(
@@ -289,13 +329,19 @@ def main() -> None:
     vision_payload_rejected = False
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.answer.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"Input: {args.input}")
     print(f"Output: {args.output}")
+    print(f"Answer: {args.answer}")
     print(f"Step 1 (Vision OCR): {MODEL_C_NAME} at {LM_STUDIO_URL}")
     print(f"Step 2 (Classification): {DEEPSEEK_MODEL} at {DEEPSEEK_API_URL}")
 
-    with args.input.open("r", encoding="utf-8") as infile, args.output.open("w", encoding="utf-8") as outfile:
+    with (
+        args.input.open("r", encoding="utf-8") as infile,
+        args.output.open("w", encoding="utf-8") as outfile,
+        args.answer.open("w", encoding="utf-8") as answerfile,
+    ):
         for row_number, line in enumerate(infile, start=1):
             if not line.strip():
                 continue
@@ -305,10 +351,12 @@ def main() -> None:
             data = json.loads(line)
             image_path_value = data.get(IMAGE_FIELD, "")
             true_label = data.get(LABEL_FIELD, "")
+            data_text = data.get("data", "")
 
             if image_path_value:
-                pred, error_message, extracted_text, raw_prediction = predict_pipeline(
+                pred, error_message, extracted_text, raw_prediction, thinking_content = predict_pipeline(
                     image_path_value,
+                    data_text,
                     args.default_on_error,
                 )
             else:
@@ -316,12 +364,15 @@ def main() -> None:
                 error_message = f"Missing image field: {IMAGE_FIELD}"
                 extracted_text = None
                 raw_prediction = None
+                thinking_content = None
 
             data["prediction"] = pred
             if extracted_text is not None:
                 data["qwen_extracted_text"] = extracted_text
             if raw_prediction is not None:
                 data["deepseek_raw_prediction"] = raw_prediction
+            if thinking_content is not None:
+                data["deepseek_thinking"] = thinking_content
             if error_message:
                 data["prediction_error"] = error_message
 
@@ -331,6 +382,15 @@ def main() -> None:
 
             outfile.write(json.dumps(data, ensure_ascii=False) + "\n")
             outfile.flush()
+            answer_entry = {
+                "id": data.get("id"),
+                "ground_truth": true_label,
+                "prediction": pred,
+                "deepseek_thinking": thinking_content,
+                "qwen_extracted_text": extracted_text,
+            }
+            answerfile.write(json.dumps(answer_entry, ensure_ascii=False) + "\n")
+            answerfile.flush()
 
             if error_message:
                 error_count += 1
@@ -348,6 +408,8 @@ def main() -> None:
                 status += f" | qwen={extracted_text[:80]!r}"
             if raw_prediction:
                 status += f" | deepseek={raw_prediction[:80]!r}"
+            if thinking_content:
+                status += f" | thinking={thinking_content[:80]!r}"
             if error_message:
                 status += f" | error={error_message[:160]}"
             print(status)
