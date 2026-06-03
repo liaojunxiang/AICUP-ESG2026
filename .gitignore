@@ -43,5 +43,6 @@ records/smoke_*.txt
 *.png
 *.jsonl
 *.csv
+*.pdf
 
 
