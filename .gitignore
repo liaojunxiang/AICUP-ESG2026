@@ -50,3 +50,5 @@ esg_macbert_output/
 esg_macbert_task1_output/
 output/
 predictions/
+esg_macbert_task1_predictions/
+esg_macbert_task1_output_hnm/

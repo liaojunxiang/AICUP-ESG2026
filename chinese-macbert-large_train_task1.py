@@ -3,7 +3,7 @@ import os
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from transformers import (
     BertTokenizer,
     BertConfig,
@@ -40,7 +40,7 @@ OUTPUT_DIR  = "./esg_macbert_task1_output"
 CHUNK_SIZE    = 512
 CHUNK_OVERLAP = 50
 
-TASK1_WEIGHTS = torch.tensor([4.0, 1.0])
+TASK1_WEIGHTS = torch.tensor([8.0, 1.0])
 NUM_EPOCHS    = 10
 
 _LABEL1_MAP = {"": 0, "no": 0, "0": 0, "yes": 1, "1": 1}
@@ -157,6 +157,18 @@ def esg_collator(features: list[dict]) -> dict:
     }
 
 
+def _make_weighted_sampler(dataset: ESGDataset) -> WeightedRandomSampler:
+    labels = [s["labels1"].item() for s in dataset.samples]
+    counts = np.bincount(labels).astype(float)
+    weights_per_class = 1.0 / np.where(counts == 0, 1.0, counts)
+    sample_weights = torch.tensor([weights_per_class[l] for l in labels], dtype=torch.float)
+    return WeightedRandomSampler(
+        weights=sample_weights,
+        num_samples=len(sample_weights),
+        replacement=True,
+    )
+
+
 def compute_metrics(eval_pred):
     logits_all, labels_all = eval_pred
 
@@ -189,6 +201,11 @@ def _weighted_loss(
 
 
 class ESGTrainer(Trainer):
+
+    def _get_train_sampler(self, *_args, **_kwargs):
+        if self.train_dataset is None:
+            return None
+        return _make_weighted_sampler(self.train_dataset)
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         labels1      = inputs.get("labels1")
@@ -226,40 +243,87 @@ def find_best_threshold(
     all_probs:  list[float] = []
     all_labels: list[int]   = []
 
+    all_chunk_counts: list[int] = []
+
     model.eval()
     with torch.no_grad():
         for batch in loader:
-            labels1_cpu = batch.pop("labels1").cpu()
-            batch.pop("chunk_count", None)
+            labels1_cpu   = batch.pop("labels1").cpu()
+            chunk_cnt_cpu = batch.pop("chunk_count").cpu()
             batch   = {k: v.to(device) for k, v in batch.items()}
             outputs = model(**batch)
             probs   = torch.softmax(outputs["logits1"].cpu(), dim=-1)[:, 1]
             all_probs.extend(probs.numpy().tolist())
             all_labels.extend(labels1_cpu.numpy().tolist())
+            all_chunk_counts.extend(chunk_cnt_cpu.numpy().tolist())
 
-    probs_arr  = np.array(all_probs)
-    labels_arr = np.array(all_labels)
+    # Aggregate chunk-level → document-level (max-pool, same as test script)
+    raw_probs  = np.array(all_probs)
+    raw_labels = np.array(all_labels)
+    raw_counts = np.array(all_chunk_counts, dtype=int)
 
-    MIN_NO_RECALL = 0.30
+    doc_probs: list[float] = []
+    doc_labels: list[int]  = []
+    i = 0
+    while i < len(raw_probs):
+        n = int(raw_counts[i])
+        doc_probs.append(float(raw_probs[i:i + n].mean()))
+        doc_labels.append(int(raw_labels[i]))
+        i += n
+
+    probs_arr  = np.array(doc_probs)
+    labels_arr = np.array(doc_labels)
+
     best_thresh, best_f1 = 0.5, 0.0
-
-    for t in np.arange(0.1, 0.91, 0.01):
-        preds     = (probs_arr >= t).astype(int)
-        no_recall = recall_score(labels_arr, preds, labels=[0], average="macro", zero_division=0)
-        if no_recall < MIN_NO_RECALL:
-            continue
-        f1 = f1_score(labels_arr, preds, average="macro", zero_division=0)
+    for t in np.arange(0.05, 0.96, 0.01):
+        preds = (probs_arr >= t).astype(int)
+        f1    = f1_score(labels_arr, preds, average="macro", zero_division=0)
         if f1 > best_f1:
             best_f1, best_thresh = f1, t
 
-    if best_f1 == 0.0:
-        for t in np.arange(0.1, 0.91, 0.01):
-            preds = (probs_arr >= t).astype(int)
-            f1    = f1_score(labels_arr, preds, average="macro", zero_division=0)
-            if f1 > best_f1:
-                best_f1, best_thresh = f1, t
-
     return round(float(best_thresh), 4), round(float(best_f1), 4)
+
+
+def _upsample_hard_negatives(
+    model: ESGModel,
+    train_dataset: ESGDataset,
+    collator,
+    device: torch.device,
+    hn_threshold: float = 0.4,
+    upsample_factor: int = 3,
+) -> ESGDataset:
+    """Run inference on training set; duplicate No samples predicted as Yes."""
+    loader = DataLoader(train_dataset, batch_size=32, collate_fn=collator, shuffle=False)
+    all_probs: list[float] = []
+    all_labels: list[int]  = []
+
+    model.eval()
+    with torch.no_grad():
+        for batch in loader:
+            labels_cpu = batch.pop("labels1").cpu()
+            batch.pop("chunk_count", None)
+            batch   = {k: v.to(device) for k, v in batch.items()}
+            outputs = model(**batch)
+            probs   = torch.softmax(outputs["logits1"].cpu(), dim=-1)[:, 1]
+            all_probs.extend(probs.numpy().tolist())
+            all_labels.extend(labels_cpu.numpy().tolist())
+
+    hard_neg_idx = [
+        i for i, (p, l) in enumerate(zip(all_probs, all_labels))
+        if l == 0 and p >= hn_threshold
+    ]
+    print(f"[HNM] {len(hard_neg_idx)} hard negatives (No, P(Yes)>={hn_threshold:.2f}) → "
+          f"upsampled ×{upsample_factor}")
+
+    extra = [train_dataset.samples[i] for i in hard_neg_idx for _ in range(upsample_factor - 1)]
+
+    aug: ESGDataset = ESGDataset.__new__(ESGDataset)
+    aug.tokenizer  = train_dataset.tokenizer
+    aug.chunk_size = train_dataset.chunk_size
+    aug.overlap    = train_dataset.overlap
+    aug.samples    = train_dataset.samples + extra
+    print(f"[HNM] Dataset size: {len(train_dataset)} → {len(aug)}")
+    return aug
 
 
 def _resolve_model_path(model_name: str) -> tuple[str, bool]:
@@ -296,8 +360,8 @@ def _training_args(output_dir: str, epochs: int, lr: float) -> TrainingArguments
         eval_strategy="epoch",
         save_strategy="epoch",
         load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
-        greater_is_better=False,
+        metric_for_best_model="eval_task1_f1",
+        greater_is_better=True,
         logging_steps=50,
         fp16=torch.cuda.is_available(),
         dataloader_num_workers=0,
@@ -337,13 +401,32 @@ def main():
     )
     trainer.train()
 
+    # ── Phase 2: Hard Negative Mining fine-tune ────────────────────────────
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    trainer.model.to(device)
+
+    aug_train = _upsample_hard_negatives(
+        trainer.model, train_dataset, esg_collator, device
+    )
+    hnm_output = OUTPUT_DIR + "_hnm"
+    trainer2 = ESGTrainer(
+        model=trainer.model,
+        args=_training_args(hnm_output, epochs=3, lr=5e-6),
+        train_dataset=aug_train,
+        eval_dataset=eval_dataset,
+        data_collator=esg_collator,
+        compute_metrics=compute_metrics,
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
+    )
+    trainer2.train()
+    # ── End Phase 2 ────────────────────────────────────────────────────────
+
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    trainer.model.save_pretrained(OUTPUT_DIR)
+    trainer2.model.save_pretrained(OUTPUT_DIR)
     tokenizer.save_pretrained(OUTPUT_DIR)
     print(f"Model saved → {OUTPUT_DIR}")
 
-    final_model = trainer.model.eval()
-    device      = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    final_model = trainer2.model.eval()
     final_model.to(device)
 
     best_thresh, best_f1 = find_best_threshold(

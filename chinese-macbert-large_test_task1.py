@@ -94,9 +94,9 @@ def predict_document(
             out = model(**inp)
         all_logits.append(out["logits1"].cpu())
 
-    stacked    = torch.cat(all_logits, dim=0)       # (n_chunks, 2)
-    max_logits = stacked.max(dim=0).values           # (2,)
-    prob_yes   = torch.softmax(max_logits, dim=-1)[1].item()
+    stacked  = torch.cat(all_logits, dim=0)                  # (n_chunks, 2)
+    probs    = torch.softmax(stacked, dim=-1)                 # (n_chunks, 2)
+    prob_yes = probs[:, 1].mean().item()                      # mean-pool across chunks
     return 1 if prob_yes >= threshold else 0
 
 
