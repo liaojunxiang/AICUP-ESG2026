@@ -41,6 +41,7 @@ CHUNK_SIZE    = 512
 CHUNK_OVERLAP = 50
 
 TASK1_WEIGHTS = torch.tensor([4.0, 1.0])
+FOCAL_GAMMA   = 2.0
 NUM_EPOCHS    = 10
 
 _LABEL1_MAP = {"": 0, "no": 0, "0": 0, "yes": 1, "1": 1}
@@ -185,14 +186,28 @@ def compute_metrics(eval_pred):
     }
 
 
+def _focal_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    gamma: float = FOCAL_GAMMA,
+) -> torch.Tensor:
+    log_probs = torch.log_softmax(logits, dim=-1)
+    pt        = torch.exp(log_probs).gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
+    log_pt    = log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
+    focal_w   = (1.0 - pt) ** gamma
+    if weight is not None:
+        focal_w = weight[labels] * focal_w
+    return -(focal_w * log_pt)
+
+
 def _weighted_loss(
     logits1: torch.Tensor,
     labels1: torch.Tensor,
     chunk_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     device = logits1.device
-    ce1    = nn.CrossEntropyLoss(weight=TASK1_WEIGHTS.to(device), label_smoothing=0.1, reduction="none")
-    loss   = ce1(logits1, labels1)
+    loss   = _focal_loss(logits1, labels1, weight=TASK1_WEIGHTS.to(device))
 
     if chunk_counts is not None:
         loss = loss * (1.0 / chunk_counts.float().to(device))
