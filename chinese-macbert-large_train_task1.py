@@ -40,7 +40,7 @@ OUTPUT_DIR  = "./esg_macbert_task1_output"
 CHUNK_SIZE    = 512
 CHUNK_OVERLAP = 50
 
-TASK1_WEIGHTS = torch.tensor([8.0, 1.0])
+TASK1_WEIGHTS = torch.tensor([4.0, 1.0])
 NUM_EPOCHS    = 10
 
 _LABEL1_MAP = {"": 0, "no": 0, "0": 0, "yes": 1, "1": 1}
