@@ -46,3 +46,7 @@ records/smoke_*.txt
 *.pdf
 
 
+esg_macbert_output/
+esg_macbert_task1_output/
+output/
+predictions/

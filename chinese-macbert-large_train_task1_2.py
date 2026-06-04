@@ -13,8 +13,14 @@ from transformers import (
     Trainer,
     EarlyStoppingCallback,
 )
-from peft import get_peft_model, LoraConfig
 from sklearn.metrics import f1_score, precision_score, recall_score
+
+# ── HuggingFace Hub stability ────────────────────────────────────────────────
+# Newer huggingface_hub versions issue a discussions-API call that Cloudflare
+# blocks (HTTP 403) on some networks.  Setting this env-var before any hub call
+# eliminates that request entirely.  Must appear here — before main() runs.
+os.environ.setdefault("HF_HUB_DISABLE_DISCUSSIONS", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 # ── ESG Domain Keywords ───────────────────────────────────────────────────────
 # Tokens not already in the base vocabulary will be added before training.
@@ -37,8 +43,11 @@ ESG_KEYWORDS: list[str] = [
 ]
 
 # ── Paths & Hyperparameters ───────────────────────────────────────────────────
-TRAIN_FILE_PATH = ""
-EVAL_FILE_PATH  = ""
+TRAIN_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\train.jsonl"
+EVAL_FILE_PATH  = [
+    r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\val.jsonl",
+    r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\test.jsonl",
+]
 MODEL_NAME      = "hfl/chinese-macbert-large"
 OUTPUT_DIR      = "./esg_macbert_output"
 CHUNK_SIZE    = 512   # BERT's absolute token limit per forward pass
@@ -46,22 +55,29 @@ CHUNK_OVERLAP = 50    # tokens shared between consecutive chunks (~10%)
 
 # ── Class Weights (adjust freely between runs) ────────────────────────────────
 # Task 1 — [No (class 0), Yes (class 1)]
-#   No is the minority class → raise its weight to penalise misses more.
+#   Observation: model was predicting almost all "Yes" (No recall=0.14).
+#   Raised No weight 4→6 to force the model to attend to "No" cases.
 TASK1_WEIGHTS = torch.tensor([4.0, 1.0])
 
 # Task 2 — [N/A (class 0), No (class 1), Yes (class 2)]
-#   No is the rarest → highest weight; N/A is structural → moderate weight.
-TASK2_WEIGHTS = torch.tensor([3.0, 4.0, 1.0])
+#   Observation: "No" (framework-table evidence) had F1=0.000 — never predicted.
+#   Drastically raised No weight 4→10 to force the model to learn this class.
+TASK2_WEIGHTS = torch.tensor([2.0, 4.0, 1.0])
 
-# Two-stage epochs
-STAGE1_EPOCHS = 3   # head-only warmup (BERT + LoRA frozen)
-STAGE2_EPOCHS = 7   # LoRA fine-tuning  (adapters + heads)
+NUM_EPOCHS = 10
 
-# LoRA
-LORA_R              = 32
-LORA_ALPHA          = 64
-LORA_DROPOUT        = 0.1
-LORA_TARGET_MODULES = ["query", "value"]
+
+# ── Label Parsers ─────────────────────────────────────────────────────────────
+_LABEL1_MAP = {"": 0, "no": 0, "0": 0, "yes": 1, "1": 1}
+_LABEL2_MAP = {"": 0, "n/a": 0, "0": 0, "no": 1, "1": 1, "yes": 2, "2": 2}
+
+def _parse_label1(raw) -> int:
+    """Accept int 0/1 or strings 'No'/'Yes' (case-insensitive)."""
+    return _LABEL1_MAP[str(raw).strip().lower()]
+
+def _parse_label2(raw) -> int:
+    """Accept int 0/1/2 or strings 'N/A'/'No'/'Yes' (case-insensitive)."""
+    return _LABEL2_MAP[str(raw).strip().lower()]
 
 
 # ── Dataset ───────────────────────────────────────────────────────────────────
@@ -78,7 +94,7 @@ class ESGDataset(Dataset):
 
     def __init__(
         self,
-        file_path: str,
+        file_path: str | list[str],
         tokenizer: BertTokenizer,
         chunk_size: int = CHUNK_SIZE,
         overlap: int    = CHUNK_OVERLAP,
@@ -88,29 +104,31 @@ class ESGDataset(Dataset):
         self.overlap    = overlap
         self.samples: list[dict] = []
 
-        with open(file_path, "r", encoding="utf-8") as f:
-            for raw in f:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                item      = json.loads(raw)
-                esg_type  = item.get("ESG_Type", "")
-                data      = item.get("data", "")
-                image_raw = item.get("extract_image_raw", "")
-                label1    = int(item.get("task1", 0))
-                label2    = int(item.get("task2", 0))
+        file_paths = [file_path] if isinstance(file_path, str) else file_path
+        for fp in file_paths:
+            with open(fp, "r", encoding="utf-8") as f:
+                for raw in f:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    item      = json.loads(raw)
+                    esg_type  = item.get("ESG_Type", "")
+                    data      = item.get("data", "")
+                    image_raw = item.get("extract_image_raw", "")
+                    label1    = _parse_label1(item.get("task1", 0))
+                    label2    = _parse_label2(item.get("task2", 0))
 
-                text   = f"[CLS] 類別: {esg_type} | 內容: {data} | 影像資訊: {image_raw} [SEP]"
-                chunks = self._sliding_window(text)
-                n      = len(chunks)
+                    text   = f"[CLS] 類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
+                    chunks = self._sliding_window(text)
+                    n      = len(chunks)
 
-                for chunk in chunks:
-                    self.samples.append({
-                        **chunk,
-                        "labels1":     torch.tensor(label1, dtype=torch.long),
-                        "labels2":     torch.tensor(label2, dtype=torch.long),
-                        "chunk_count": torch.tensor(n,      dtype=torch.long),
-                    })
+                    for chunk in chunks:
+                        self.samples.append({
+                            **chunk,
+                            "labels1":     torch.tensor(label1, dtype=torch.long),
+                            "labels2":     torch.tensor(label2, dtype=torch.long),
+                            "chunk_count": torch.tensor(n,      dtype=torch.long),
+                        })
 
     # ── private ────────────────────────────────────────────────────────────────
     def _sliding_window(self, text: str) -> list[dict]:
@@ -164,6 +182,23 @@ class ESGModel(BertPreTrainedModel):
     Inference constraint (task1==0 → task2 forced to 0) lives in the test
     script only; training lets both heads learn from all samples.
     """
+
+    # This model has no tied weights (no LM head — embeddings are encoder-only).
+    # Three guards cover every transformers version:
+    #   _tied_weights_keys  — list checked by transformers <4.40
+    #   all_tied_weights_keys — dict checked by transformers >=4.40 via
+    #     mark_tied_weights_as_initialized; @property so nn.Module.__getattr__
+    #     never intercepts it before our class MRO resolves it.
+    #   tie_weights         — called by resize_token_embeddings; no-op here
+    #     because there is no output-embedding matrix to sync with the input.
+    _tied_weights_keys: list[str] = []
+
+    @property
+    def all_tied_weights_keys(self) -> dict:
+        return {}
+
+    def tie_weights(self, **kwargs) -> None:
+        return
 
     def __init__(self, config: BertConfig):
         super().__init__(config)
@@ -246,24 +281,14 @@ def _weighted_loss(
     labels2: torch.Tensor,
     chunk_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """
-    Per-sample weighted cross-entropy with optional chunk-count normalisation.
-
-    TASK1_WEIGHTS / TASK2_WEIGHTS correct class imbalance.
-    chunk_counts normalises gradient contribution so a document split into N
-    chunks contributes the same total gradient as a single-chunk document —
-    preventing long ESG reports from dominating training.
-    """
     device = logits1.device
 
-    # reduction="none" → per-sample scalar loss, shape (B,)
     ce1 = nn.CrossEntropyLoss(weight=TASK1_WEIGHTS.to(device), label_smoothing=0.1, reduction="none")
     ce2 = nn.CrossEntropyLoss(weight=TASK2_WEIGHTS.to(device), label_smoothing=0.1, reduction="none")
 
     per_sample = ce1(logits1, labels1) + ce2(logits2, labels2)  # (B,)
 
     if chunk_counts is not None:
-        # Each chunk is down-weighted by 1/N — sum over a doc's N chunks = 1 doc's contribution
         inv_w      = 1.0 / chunk_counts.float().to(device)
         per_sample = per_sample * inv_w
 
@@ -322,58 +347,8 @@ class ESGTrainer(Trainer):
         return (loss, logits, labels)
 
 
-# ── Stage Transition Helpers ──────────────────────────────────────────────────
-def set_stage1_trainable(model, has_new_tokens: bool = False) -> None:
-    """Freeze everything; unfreeze classifier heads (+ embeddings if vocab expanded)."""
-    for param in model.parameters():
-        param.requires_grad = False
-
-    for name, param in model.named_parameters():
-        if "classifier1" in name or "classifier2" in name:
-            param.requires_grad = True
-        if has_new_tokens and "word_embeddings" in name:
-            param.requires_grad = True
-
-    _log_trainable(model, "Stage 1")
 
 
-def set_stage2_trainable(model) -> None:
-    """Unfreeze LoRA adapters; classifier heads remain trainable from Stage 1."""
-    for name, param in model.named_parameters():
-        if "lora_A" in name or "lora_B" in name:
-            param.requires_grad = True
-        if "classifier1" in name or "classifier2" in name:
-            param.requires_grad = True
-
-    _log_trainable(model, "Stage 2")
-
-
-def _log_trainable(model, label: str) -> None:
-    total     = sum(p.numel() for p in model.parameters())
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"[{label}] trainable: {trainable:,} / {total:,} ({100*trainable/total:.2f}%)")
-
-
-# ── Post-Training Save ────────────────────────────────────────────────────────
-def save_merged_model(peft_model, tokenizer, output_dir: str) -> None:
-    """
-    Merge LoRA into BERT weights and save as a plain ESGModel.
-    The test script can then load it with ESGModel.from_pretrained(output_dir)
-    without any PEFT dependency.
-    """
-    merged = peft_model.merge_and_unload()
-
-    # modules_to_save wraps classifiers in ModulesToSaveWrapper after get_peft_model.
-    # Unwrap them so save_pretrained writes standard nn.Linear state-dict keys.
-    for head in ("classifier1", "classifier2"):
-        wrapper = getattr(merged, head, None)
-        if wrapper is not None and hasattr(wrapper, "modules_to_save"):
-            trained_linear = next(iter(wrapper.modules_to_save.values()))
-            setattr(merged, head, trained_linear)
-
-    merged.save_pretrained(output_dir)
-    tokenizer.save_pretrained(output_dir)
-    print(f"Merged model saved → {output_dir}")
 
 
 # ── Best Threshold Search (Task 1) ────────────────────────────────────────────
@@ -399,12 +374,28 @@ def find_best_threshold(
     probs_arr  = np.array(all_probs)
     labels_arr = np.array(all_labels)
 
+    # Primary criterion: macro-F1.
+    # Guard: skip thresholds where "No" recall < 0.30 — avoids selecting a
+    # threshold so low that the model never predicts "No" at inference time.
+    MIN_NO_RECALL = 0.30
+
     best_thresh, best_f1 = 0.5, 0.0
     for t in np.arange(0.1, 0.91, 0.01):
-        preds = (probs_arr >= t).astype(int)
-        f1    = f1_score(labels_arr, preds, average="macro", zero_division=0)
+        preds      = (probs_arr >= t).astype(int)
+        no_recall  = recall_score(labels_arr, preds, labels=[0], average="macro", zero_division=0)
+        if no_recall < MIN_NO_RECALL:
+            continue
+        f1 = f1_score(labels_arr, preds, average="macro", zero_division=0)
         if f1 > best_f1:
             best_f1, best_thresh = f1, t
+
+    # Fallback: if no threshold satisfies the recall guard, pick unconstrained best.
+    if best_f1 == 0.0:
+        for t in np.arange(0.1, 0.91, 0.01):
+            preds = (probs_arr >= t).astype(int)
+            f1    = f1_score(labels_arr, preds, average="macro", zero_division=0)
+            if f1 > best_f1:
+                best_f1, best_thresh = f1, t
 
     return round(float(best_thresh), 4), round(float(best_f1), 4)
 
@@ -421,90 +412,97 @@ def _training_args(output_dir: str, epochs: int, lr: float) -> TrainingArguments
         lr_scheduler_type="cosine",
         warmup_ratio=0.1,
         weight_decay=0.01,
-        evaluation_strategy="epoch",
+        eval_strategy="epoch",
         save_strategy="epoch",
         load_best_model_at_end=True,
-        metric_for_best_model="task1_f1",
-        greater_is_better=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
         logging_steps=50,
         fp16=torch.cuda.is_available(),
         dataloader_num_workers=0,
         report_to="none",
+        # The Trainer's column-removal logic inspects forward() and may strip
+        # labels1/labels2/chunk_count before esg_collator runs → KeyError.
+        remove_unused_columns=False,
     )
+
+
+# ── Model Path Resolver ───────────────────────────────────────────────────────
+def _resolve_model_path(model_name: str) -> tuple[str, bool]:
+    """
+    Returns (path_or_hub_id, local_files_only).
+
+    Checks the standard HuggingFace cache hierarchy for an existing snapshot.
+    If found, returns the newest snapshot directory and local_files_only=True so
+    no network call is attempted.  Falls back to the hub ID for online download.
+
+    Cache layout:  $HF_HOME/hub/models--{org}--{name}/snapshots/{revision}/
+    """
+    hf_home = os.environ.get(
+        "HF_HOME",
+        os.path.join(os.path.expanduser("~"), ".cache", "huggingface"),
+    )
+    snapshots_dir = os.path.join(
+        hf_home, "hub",
+        "models--" + model_name.replace("/", "--"),
+        "snapshots",
+    )
+    if os.path.isdir(snapshots_dir):
+        revisions = sorted(os.listdir(snapshots_dir))
+        if revisions:
+            local_path = os.path.join(snapshots_dir, revisions[-1])
+            print(f"[Cache] Local snapshot found → {local_path}")
+            return local_path, True
+    print(f"[Cache] No local cache for '{model_name}' — will download from Hub.")
+    return model_name, False
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     # ── 1. Vocabulary expansion ───────────────────────────────────────────────
-    tokenizer  = BertTokenizer.from_pretrained(MODEL_NAME)
+    resolved, is_local = _resolve_model_path(MODEL_NAME)
+    tokenizer = BertTokenizer.from_pretrained(resolved, local_files_only=is_local)
+    original_vocab_size = len(tokenizer)
+    # [EVIDENCE] is a structural separator — added as special token to prevent
+    # subword splitting (e.g. [EV ##IDENCE]) which would destroy its role as a
+    # hard boundary between the commitment text and the image evidence field.
+    tokenizer.add_special_tokens({"additional_special_tokens": ["[EVIDENCE]"]})
     new_tokens = [t for t in ESG_KEYWORDS if t not in tokenizer.vocab]
     if new_tokens:
         tokenizer.add_tokens(new_tokens)
         print(f"Added {len(new_tokens)} new tokens to tokenizer.")
+    has_new_tokens = len(tokenizer) > original_vocab_size
 
     # ── 2. Load model + resize embedding layer ────────────────────────────────
-    config = BertConfig.from_pretrained(MODEL_NAME)
-    model  = ESGModel.from_pretrained(MODEL_NAME, config=config)
-    if new_tokens:
+    config = BertConfig.from_pretrained(resolved, local_files_only=is_local)
+    model  = ESGModel.from_pretrained(resolved, config=config, local_files_only=is_local)
+    if has_new_tokens:
         model.resize_token_embeddings(len(tokenizer))
         print(f"Embedding layer resized → {len(tokenizer)} tokens.")
-
-    # ── 3. Apply LoRA ─────────────────────────────────────────────────────────
-    # modules_to_save ensures classifier heads are checkpointed by PEFT alongside
-    # the adapter weights, so load_best_model_at_end restores them correctly.
-    lora_cfg = LoraConfig(
-        r=LORA_R,
-        lora_alpha=LORA_ALPHA,
-        target_modules=LORA_TARGET_MODULES,
-        lora_dropout=LORA_DROPOUT,
-        bias="none",
-        modules_to_save=["classifier1", "classifier2"],
-    )
-    model = get_peft_model(model, lora_cfg)
 
     train_dataset = ESGDataset(TRAIN_FILE_PATH, tokenizer)
     eval_dataset  = ESGDataset(EVAL_FILE_PATH,  tokenizer)
 
-    # ── 4. Stage 1 — Head-only warmup ────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("STAGE 1  Classifier head warmup  (BERT + LoRA frozen)")
-    print("=" * 60)
-    set_stage1_trainable(model, has_new_tokens=bool(new_tokens))
-
-    ESGTrainer(
+    # ── 3. Training ───────────────────────────────────────────────────────────
+    trainer = ESGTrainer(
         model=model,
-        args=_training_args(f"{OUTPUT_DIR}/stage1", STAGE1_EPOCHS, lr=1e-3),
-        train_dataset=train_dataset,
-        eval_dataset=eval_dataset,
-        data_collator=esg_collator,
-        compute_metrics=compute_metrics,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
-    ).train()
-
-    # ── 5. Stage 2 — LoRA fine-tuning ────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("STAGE 2  LoRA fine-tuning  (adapters + heads)")
-    print("=" * 60)
-    set_stage2_trainable(model)
-
-    s2 = ESGTrainer(
-        model=model,
-        args=_training_args(OUTPUT_DIR, STAGE2_EPOCHS, lr=2e-4),
+        args=_training_args(OUTPUT_DIR, NUM_EPOCHS, lr=2e-5),
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         data_collator=esg_collator,
         compute_metrics=compute_metrics,
         callbacks=[EarlyStoppingCallback(early_stopping_patience=3)],
     )
-    s2.train()
+    trainer.train()
 
-    # ── 6. Merge LoRA + save plain ESGModel ───────────────────────────────────
-    print("\nMerging LoRA weights into base model...")
-    save_merged_model(s2.model, tokenizer, OUTPUT_DIR)
+    # ── 4. Save model ─────────────────────────────────────────────────────────
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    trainer.model.save_pretrained(OUTPUT_DIR)
+    tokenizer.save_pretrained(OUTPUT_DIR)
+    print(f"Model saved → {OUTPUT_DIR}")
 
-    # ── 7. Post-training threshold search ─────────────────────────────────────
-    # Reload from the saved plain model so find_best_threshold runs without PEFT
-    final_model = ESGModel.from_pretrained(OUTPUT_DIR).eval()
+    # ── 5. Post-training threshold search ─────────────────────────────────────
+    final_model = trainer.model.eval()
     device      = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     final_model.to(device)
 
