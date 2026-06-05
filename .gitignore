@@ -48,7 +48,10 @@ records/smoke_*.txt
 
 esg_macbert_output/
 esg_macbert_task1_output/
+esg_macbert_task4_output/
 output/
 predictions/
 esg_macbert_task1_predictions/
 esg_macbert_task1_output_hnm/
+esg_macbert_task4_predictions/
+esg_macbert_task4_output_hnm/

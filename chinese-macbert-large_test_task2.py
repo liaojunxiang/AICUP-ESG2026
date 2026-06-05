@@ -37,13 +37,18 @@ class ESGModel(BertPreTrainedModel):
         self.classifier = nn.Linear(config.hidden_size, 3)
         self.init_weights()
 
+    @staticmethod
+    def _mean_pool(hidden: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        expanded = mask.unsqueeze(-1).float()
+        return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
+
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
         outputs = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(outputs.pooler_output)
+        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
         return {"logits2": self.classifier(pooled)}
 
 
@@ -82,7 +87,7 @@ def predict_document(
 ) -> int:
     chunks = sliding_window(text, tokenizer)
 
-    all_logits = []
+    all_probs = []
     for i in range(0, len(chunks), BATCH_SIZE):
         batch = chunks[i: i + BATCH_SIZE]
         inp = {
@@ -91,11 +96,12 @@ def predict_document(
         }
         with torch.no_grad():
             out = model(**inp)
-        all_logits.append(out["logits2"].cpu())
+        probs = torch.softmax(out["logits2"].cpu(), dim=-1)  # (batch, 3)
+        all_probs.append(probs)
 
-    stacked    = torch.cat(all_logits, dim=0)       # (n_chunks, 3)
-    max_logits = stacked.max(dim=0).values           # (3,)
-    return int(max_logits.argmax().item())
+    stacked    = torch.cat(all_probs, dim=0)    # (n_chunks, 3)
+    mean_probs = stacked.mean(dim=0)            # (3,)
+    return int(mean_probs.argmax().item())
 
 
 _T2_STR  = {0: "N/A", 1: "No", 2: "Yes"}
@@ -126,7 +132,7 @@ def main():
         esg_type  = item.get("ESG_Type", "")
         data      = item.get("data", "")
         image_raw = item.get("extract_image_raw", "")
-        text      = f"[CLS] 類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
+        text      = f"[CLS] 判斷：以下ESG承諾是否附有具體執行計畫或支持佐證？類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
 
         p2  = predict_document(model, tokenizer, text)
         gt2 = _parse_gt2(item.get("task2"))

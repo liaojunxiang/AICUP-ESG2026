@@ -41,7 +41,8 @@ CHUNK_SIZE    = 512
 CHUNK_OVERLAP = 50
 
 TASK1_WEIGHTS = torch.tensor([4.0, 1.0])
-FOCAL_GAMMA   = 2.0
+FOCAL_GAMMA   = 2.5
+MARGIN        = 0.2
 NUM_EPOCHS    = 10
 
 _LABEL1_MAP = {"": 0, "no": 0, "0": 0, "yes": 1, "1": 1}
@@ -76,7 +77,7 @@ class ESGDataset(Dataset):
                     image_raw = item.get("extract_image_raw", "")
                     label1    = _parse_label1(item.get("task1", 0))
 
-                    text   = f"[CLS] 類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
+                    text   = f"[CLS] 判斷：以下ESG文字是否包含具體承諾？類別: {esg_type} | 文字: {data} | [EVIDENCE] {image_raw} [SEP]"
                     chunks = self._sliding_window(text)
                     n      = len(chunks)
 
@@ -138,13 +139,18 @@ class ESGModel(BertPreTrainedModel):
         self.classifier = nn.Linear(config.hidden_size, 2)   # No / Yes
         self.init_weights()
 
+    @staticmethod
+    def _mean_pool(hidden: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        expanded = mask.unsqueeze(-1).float()
+        return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
+
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
         outputs = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(outputs.pooler_output)
+        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
         return {"logits1": self.classifier(pooled)}
 
 
@@ -191,7 +197,11 @@ def _focal_loss(
     labels: torch.Tensor,
     weight: torch.Tensor | None = None,
     gamma: float = FOCAL_GAMMA,
+    margin: float = MARGIN,
 ) -> torch.Tensor:
+    if margin > 0.0:
+        one_hot = torch.zeros_like(logits).scatter_(1, labels.unsqueeze(1), 1.0)
+        logits  = logits - margin * one_hot
     log_probs = torch.log_softmax(logits, dim=-1)
     pt        = torch.exp(log_probs).gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
     log_pt    = log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
@@ -291,10 +301,11 @@ def find_best_threshold(
 
     best_thresh, best_f1 = 0.5, 0.0
     for t in np.arange(0.05, 0.96, 0.01):
-        preds = (probs_arr >= t).astype(int)
-        f1    = f1_score(labels_arr, preds, average="macro", zero_division=0)
-        if f1 > best_f1:
-            best_f1, best_thresh = f1, t
+        preds   = (probs_arr >= t).astype(int)
+        f1_per  = f1_score(labels_arr, preds, average=None, zero_division=0, labels=[0, 1])
+        score   = min(f1_per[0], f1_per[1])   # max-min: lift the weaker class without sacrificing the stronger
+        if score > best_f1:
+            best_f1, best_thresh = score, t
 
     return round(float(best_thresh), 4), round(float(best_f1), 4)
 
@@ -304,8 +315,8 @@ def _upsample_hard_negatives(
     train_dataset: ESGDataset,
     collator,
     device: torch.device,
-    hn_threshold: float = 0.4,
-    upsample_factor: int = 3,
+    hn_threshold: float = 0.3,
+    upsample_factor: int = 5,
 ) -> ESGDataset:
     """Run inference on training set; duplicate No samples predicted as Yes."""
     loader = DataLoader(train_dataset, batch_size=32, collate_fn=collator, shuffle=False)
@@ -421,7 +432,8 @@ def main():
     trainer.model.to(device)
 
     aug_train = _upsample_hard_negatives(
-        trainer.model, train_dataset, esg_collator, device
+        trainer.model, train_dataset, esg_collator, device,
+        hn_threshold=0.3, upsample_factor=5,
     )
     hnm_output = OUTPUT_DIR + "_hnm"
     trainer2 = ESGTrainer(

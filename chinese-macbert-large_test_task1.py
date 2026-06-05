@@ -37,13 +37,18 @@ class ESGModel(BertPreTrainedModel):
         self.classifier = nn.Linear(config.hidden_size, 2)
         self.init_weights()
 
+    @staticmethod
+    def _mean_pool(hidden: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        expanded = mask.unsqueeze(-1).float()
+        return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
+
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
         outputs = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(outputs.pooler_output)
+        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
         return {"logits1": self.classifier(pooled)}
 
 
@@ -137,7 +142,7 @@ def main():
         esg_type  = item.get("ESG_Type", "")
         data      = item.get("data", "")
         image_raw = item.get("extract_image_raw", "")
-        text      = f"[CLS] 類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
+        text      = f"[CLS] 判斷：以下ESG文字是否包含具體承諾？類別: {esg_type} | 文字: {data} | [EVIDENCE] {image_raw} [SEP]"
 
         p1  = predict_document(model, tokenizer, text, threshold)
         gt1 = _parse_gt1(item.get("task1"))

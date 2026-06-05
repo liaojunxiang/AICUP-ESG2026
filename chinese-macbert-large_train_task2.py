@@ -3,7 +3,7 @@ import os
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from transformers import (
     BertTokenizer,
     BertConfig,
@@ -40,7 +40,10 @@ OUTPUT_DIR  = "./esg_macbert_task2_output"
 CHUNK_SIZE    = 512
 CHUNK_OVERLAP = 50
 
+# N/A=0, No=1, Yes=2
 TASK2_WEIGHTS = torch.tensor([2.0, 4.0, 1.0])
+FOCAL_GAMMA   = 2.5
+MARGIN        = 0.2
 NUM_EPOCHS    = 10
 
 _LABEL2_MAP = {"": 0, "n/a": 0, "0": 0, "no": 1, "1": 1, "yes": 2, "2": 2}
@@ -75,7 +78,7 @@ class ESGDataset(Dataset):
                     image_raw = item.get("extract_image_raw", "")
                     label2    = _parse_label2(item.get("task2", 0))
 
-                    text   = f"[CLS] 類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
+                    text   = f"[CLS] 判斷：以下ESG承諾是否附有具體執行計畫或支持佐證？類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
                     chunks = self._sliding_window(text)
                     n      = len(chunks)
 
@@ -137,13 +140,18 @@ class ESGModel(BertPreTrainedModel):
         self.classifier = nn.Linear(config.hidden_size, 3)   # N/A / No / Yes
         self.init_weights()
 
+    @staticmethod
+    def _mean_pool(hidden: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        expanded = mask.unsqueeze(-1).float()
+        return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
+
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
         outputs = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(outputs.pooler_output)
+        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
         return {"logits2": self.classifier(pooled)}
 
 
@@ -155,6 +163,18 @@ def esg_collator(features: list[dict]) -> dict:
         "labels2":        torch.stack([f["labels2"]        for f in features]),
         "chunk_count":    torch.stack([f["chunk_count"]    for f in features]),
     }
+
+
+def _make_weighted_sampler(dataset: ESGDataset) -> WeightedRandomSampler:
+    labels = [s["labels2"].item() for s in dataset.samples]
+    counts = np.bincount(labels, minlength=3).astype(float)
+    weights_per_class = 1.0 / np.where(counts == 0, 1.0, counts)
+    sample_weights = torch.tensor([weights_per_class[l] for l in labels], dtype=torch.float)
+    return WeightedRandomSampler(
+        weights=sample_weights,
+        num_samples=len(sample_weights),
+        replacement=True,
+    )
 
 
 def compute_metrics(eval_pred):
@@ -169,8 +189,27 @@ def compute_metrics(eval_pred):
     return {
         "task2_f1":      r(f1_2),
         "t2_prec_na":    r(pr2[0]), "t2_prec_no":    r(pr2[1]), "t2_prec_yes":   r(pr2[2]),
-        "t2_recall_na":  r(rc2[0]), "t2_recall_no":  r(rc2[1]), "t2_recall_yes":  r(rc2[2]),
+        "t2_recall_na":  r(rc2[0]), "t2_recall_no":  r(rc2[1]), "t2_recall_yes": r(rc2[2]),
     }
+
+
+def _focal_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    gamma: float = FOCAL_GAMMA,
+    margin: float = MARGIN,
+) -> torch.Tensor:
+    if margin > 0.0:
+        one_hot = torch.zeros_like(logits).scatter_(1, labels.unsqueeze(1), 1.0)
+        logits  = logits - margin * one_hot
+    log_probs = torch.log_softmax(logits, dim=-1)
+    pt        = torch.exp(log_probs).gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
+    log_pt    = log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
+    focal_w   = (1.0 - pt) ** gamma
+    if weight is not None:
+        focal_w = weight[labels] * focal_w
+    return -(focal_w * log_pt)
 
 
 def _weighted_loss(
@@ -179,8 +218,7 @@ def _weighted_loss(
     chunk_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     device = logits2.device
-    ce2    = nn.CrossEntropyLoss(weight=TASK2_WEIGHTS.to(device), label_smoothing=0.1, reduction="none")
-    loss   = ce2(logits2, labels2)
+    loss   = _focal_loss(logits2, labels2, weight=TASK2_WEIGHTS.to(device))
 
     if chunk_counts is not None:
         loss = loss * (1.0 / chunk_counts.float().to(device))
@@ -189,6 +227,11 @@ def _weighted_loss(
 
 
 class ESGTrainer(Trainer):
+
+    def _get_train_sampler(self, *_):
+        if self.train_dataset is None:
+            return None
+        return _make_weighted_sampler(self.train_dataset)
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         labels2      = inputs.get("labels2")
@@ -216,6 +259,99 @@ class ESGTrainer(Trainer):
         logits = outputs["logits2"].detach()
         labels = labels2.detach() if labels2 is not None else None
         return (loss, logits, labels)
+
+
+def evaluate_final_metrics(
+    model, eval_dataset: ESGDataset, collator, device: torch.device
+) -> dict:
+    loader = DataLoader(eval_dataset, batch_size=32, collate_fn=collator, shuffle=False)
+
+    all_probs:  list[np.ndarray] = []
+    all_labels: list[int]        = []
+    all_chunk_counts: list[int]  = []
+
+    model.eval()
+    with torch.no_grad():
+        for batch in loader:
+            labels2_cpu   = batch.pop("labels2").cpu()
+            chunk_cnt_cpu = batch.pop("chunk_count").cpu()
+            batch   = {k: v.to(device) for k, v in batch.items()}
+            outputs = model(**batch)
+            probs   = torch.softmax(outputs["logits2"].cpu(), dim=-1)
+            all_probs.extend(probs.numpy().tolist())
+            all_labels.extend(labels2_cpu.numpy().tolist())
+            all_chunk_counts.extend(chunk_cnt_cpu.numpy().tolist())
+
+    # Aggregate chunk-level → document-level (mean-pool softmax probabilities)
+    raw_probs  = np.array(all_probs)   # (N, 3)
+    raw_labels = np.array(all_labels)
+    raw_counts = np.array(all_chunk_counts, dtype=int)
+
+    doc_probs: list[np.ndarray] = []
+    doc_labels: list[int]       = []
+    i = 0
+    while i < len(raw_probs):
+        n = int(raw_counts[i])
+        doc_probs.append(raw_probs[i:i + n].mean(axis=0))
+        doc_labels.append(int(raw_labels[i]))
+        i += n
+
+    probs_arr  = np.array(doc_probs)   # (D, 3)
+    labels_arr = np.array(doc_labels)
+    preds_arr  = np.argmax(probs_arr, axis=1)
+
+    f1_macro = float(f1_score(labels_arr, preds_arr, average="macro", zero_division=0))
+    f1_per   = f1_score(labels_arr, preds_arr, average=None, zero_division=0, labels=[0, 1, 2]).tolist()
+
+    return {
+        "task2_macro_f1": round(f1_macro, 4),
+        "task2_f1_na":    round(f1_per[0], 4),
+        "task2_f1_no":    round(f1_per[1], 4),
+        "task2_f1_yes":   round(f1_per[2], 4),
+    }
+
+
+def _upsample_hard_negatives(
+    model: ESGModel,
+    train_dataset: ESGDataset,
+    collator,
+    device: torch.device,
+    hn_threshold: float = 0.3,
+    upsample_factor: int = 5,
+) -> ESGDataset:
+    """Run inference on training set; duplicate No samples predicted as Yes."""
+    loader = DataLoader(train_dataset, batch_size=32, collate_fn=collator, shuffle=False)
+    all_probs: list[np.ndarray] = []
+    all_labels: list[int]       = []
+
+    model.eval()
+    with torch.no_grad():
+        for batch in loader:
+            labels_cpu = batch.pop("labels2").cpu()
+            batch.pop("chunk_count", None)
+            batch   = {k: v.to(device) for k, v in batch.items()}
+            outputs = model(**batch)
+            probs   = torch.softmax(outputs["logits2"].cpu(), dim=-1)
+            all_probs.extend(probs.numpy().tolist())
+            all_labels.extend(labels_cpu.numpy().tolist())
+
+    # Hard negatives: No (1) samples where model gives high P(Yes=2)
+    hard_neg_idx = [
+        i for i, (p, l) in enumerate(zip(all_probs, all_labels))
+        if l == 1 and p[2] >= hn_threshold
+    ]
+    print(f"[HNM] {len(hard_neg_idx)} hard negatives (No, P(Yes)>={hn_threshold:.2f}) → "
+          f"upsampled ×{upsample_factor}")
+
+    extra = [train_dataset.samples[i] for i in hard_neg_idx for _ in range(upsample_factor - 1)]
+
+    aug: ESGDataset = ESGDataset.__new__(ESGDataset)
+    aug.tokenizer  = train_dataset.tokenizer
+    aug.chunk_size = train_dataset.chunk_size
+    aug.overlap    = train_dataset.overlap
+    aug.samples    = train_dataset.samples + extra
+    print(f"[HNM] Dataset size: {len(train_dataset)} → {len(aug)}")
+    return aug
 
 
 def _resolve_model_path(model_name: str) -> tuple[str, bool]:
@@ -252,8 +388,8 @@ def _training_args(output_dir: str, epochs: int, lr: float) -> TrainingArguments
         eval_strategy="epoch",
         save_strategy="epoch",
         load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
-        greater_is_better=False,
+        metric_for_best_model="eval_task2_f1",
+        greater_is_better=True,
         logging_steps=50,
         fp16=torch.cuda.is_available(),
         dataloader_num_workers=0,
@@ -293,10 +429,43 @@ def main():
     )
     trainer.train()
 
+    # ── Phase 2: Hard Negative Mining fine-tune ────────────────────────────
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    trainer.model.to(device)
+
+    aug_train = _upsample_hard_negatives(
+        trainer.model, train_dataset, esg_collator, device,
+        hn_threshold=0.3, upsample_factor=5,
+    )
+    hnm_output = OUTPUT_DIR + "_hnm"
+    trainer2 = ESGTrainer(
+        model=trainer.model,
+        args=_training_args(hnm_output, epochs=3, lr=5e-6),
+        train_dataset=aug_train,
+        eval_dataset=eval_dataset,
+        data_collator=esg_collator,
+        compute_metrics=compute_metrics,
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
+    )
+    trainer2.train()
+    # ── End Phase 2 ────────────────────────────────────────────────────────
+
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    trainer.model.save_pretrained(OUTPUT_DIR)
+    trainer2.model.save_pretrained(OUTPUT_DIR)
     tokenizer.save_pretrained(OUTPUT_DIR)
     print(f"Model saved → {OUTPUT_DIR}")
+
+    final_model = trainer2.model.eval()
+    final_model.to(device)
+
+    metrics = evaluate_final_metrics(final_model, eval_dataset, esg_collator, device)
+
+    with open(os.path.join(OUTPUT_DIR, "final_metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2)
+
+    print(f"\nTask 2 final metrics:")
+    for k, v in metrics.items():
+        print(f"  {k}: {v:.4f}")
     print("Done.")
 
 
