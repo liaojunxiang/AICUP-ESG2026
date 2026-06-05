@@ -28,9 +28,11 @@ ESG_KEYWORDS: list[str] = [
     "反貪腐", "法遵管理", "永續報告書",
     "承諾", "預計", "將於", "旨在", "計畫", "目標設定", "落實", "執行", "投入", "建立",
     "TCFD", "SASB", "GRI", "CDP", "SDGs", "Scope1", "Scope2", "Scope3",
+    "漂綠", "模糊", "誇大", "虛假", "誤導", "不實", "未達標", "無依據",
 ]
 
 TRAIN_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\train.jsonl"
+VAL_FILE_PATH   = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\val.jsonl"
 EVAL_FILE_PATH  = [
     r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\val.jsonl",
     r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\test.jsonl",
@@ -41,10 +43,11 @@ CHUNK_SIZE    = 512
 CHUNK_OVERLAP = 50
 
 # Clear=0, Not Clear=1, Misleading=2, N/A=3
-TASK3_WEIGHTS = torch.tensor([1.0, 2.0, 4.0, 2.0])
-FOCAL_GAMMA   = 2.5
-MARGIN        = 0.2
-NUM_EPOCHS    = 10
+# N/A 降到 1.0 防止過預測；Clear 升到 1.5 減少 Clear→N/A 誤判；Not Clear 升到 5.0
+TASK3_WEIGHTS = torch.tensor([1.5, 5.0, 10.0, 1.0])
+FOCAL_GAMMA   = 3.0
+MARGIN        = 0.3
+NUM_EPOCHS    = 12
 
 _LABEL3_MAP = {
     "": 3, "n/a": 3, "3": 3,
@@ -83,7 +86,14 @@ class ESGDataset(Dataset):
                     image_raw = item.get("extract_image_raw", "")
                     label3    = _parse_label3(item.get("task3", 3))
 
-                    text   = f"[CLS] 判斷：以下ESG承諾語義是否明確、無模糊字眼？請評估潛在漂綠風險。類別: {esg_type} | 摘要: {data} | [原文] {image_raw} [SEP]"
+                    text = (
+                        f"任務：判斷ESG承諾語義清晰度與漂綠風險。"
+                        f"Clear=有明確ESG承諾且含具體數字或年份或比例目標；"
+                        f"Not Clear=有ESG承諾但語義模糊缺乏量化指標；"
+                        f"Misleading=ESG陳述有誇大或誤導有漂綠疑慮；"
+                        f"N/A=非ESG承諾僅為一般業務或財務或背景描述。"
+                        f"[原文] {image_raw} | 摘要: {data} | 類別: {esg_type}"
+                    )
                     chunks = self._sliding_window(text)
                     n      = len(chunks)
 
@@ -129,6 +139,7 @@ class ESGDataset(Dataset):
 
 
 class ESGModel(BertPreTrainedModel):
+    """CLS + mean pool 雙特徵拼接 + 2 層 MLP classifier"""
     _tied_weights_keys: list[str] = []
 
     @property
@@ -140,9 +151,15 @@ class ESGModel(BertPreTrainedModel):
 
     def __init__(self, config: BertConfig):
         super().__init__(config)
-        self.bert       = BertModel(config)
-        self.dropout    = nn.Dropout(config.hidden_dropout_prob)
-        self.classifier = nn.Linear(config.hidden_size, 4)   # Clear / Not Clear / Misleading / N/A
+        self.bert    = BertModel(config)
+        self.dropout = nn.Dropout(0.2)
+        hidden = config.hidden_size
+        self.classifier = nn.Sequential(
+            nn.Linear(hidden * 2, hidden),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(hidden, 4),
+        )
         self.init_weights()
 
     @staticmethod
@@ -151,12 +168,14 @@ class ESGModel(BertPreTrainedModel):
         return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
 
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
-        outputs = self.bert(
+        outputs  = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
+        cls_vec  = outputs.last_hidden_state[:, 0]
+        mean_vec = self._mean_pool(outputs.last_hidden_state, attention_mask)
+        pooled   = self.dropout(torch.cat([cls_vec, mean_vec], dim=-1))
         return {"logits3": self.classifier(pooled)}
 
 
@@ -173,6 +192,8 @@ def esg_collator(features: list[dict]) -> dict:
 def _make_weighted_sampler(dataset: ESGDataset) -> WeightedRandomSampler:
     labels = [s["labels3"].item() for s in dataset.samples]
     counts = np.bincount(labels, minlength=4).astype(float)
+    print(f"[Sampler] Class counts: Clear={int(counts[0])}, NotClear={int(counts[1])}, "
+          f"Misleading={int(counts[2])}, N/A={int(counts[3])}")
     weights_per_class = 1.0 / np.where(counts == 0, 1.0, counts)
     sample_weights = torch.tensor([weights_per_class[l] for l in labels], dtype=torch.float)
     return WeightedRandomSampler(
@@ -268,53 +289,97 @@ class ESGTrainer(Trainer):
         return (loss, logits, labels)
 
 
-def evaluate_final_metrics(
-    model, eval_dataset: ESGDataset, collator, device: torch.device
-) -> dict:
-    loader = DataLoader(eval_dataset, batch_size=32, collate_fn=collator, shuffle=False)
-
-    all_probs: list[list]    = []
-    all_labels: list[int]    = []
-    all_chunk_counts: list[int] = []
+def _run_inference(model, dataset: ESGDataset, collator, device) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return (probs, labels, chunk_counts) arrays."""
+    loader = DataLoader(dataset, batch_size=32, collate_fn=collator, shuffle=False)
+    all_probs, all_labels, all_counts = [], [], []
 
     model.eval()
     with torch.no_grad():
         for batch in loader:
-            labels3_cpu   = batch.pop("labels3").cpu()
-            chunk_cnt_cpu = batch.pop("chunk_count").cpu()
-            batch   = {k: v.to(device) for k, v in batch.items()}
-            outputs = model(**batch)
-            probs   = torch.softmax(outputs["logits3"].cpu(), dim=-1)
+            labels_cpu = batch.pop("labels3").cpu()
+            counts_cpu = batch.pop("chunk_count").cpu()
+            batch      = {k: v.to(device) for k, v in batch.items()}
+            outputs    = model(**batch)
+            probs      = torch.softmax(outputs["logits3"].cpu(), dim=-1)
             all_probs.extend(probs.numpy().tolist())
-            all_labels.extend(labels3_cpu.numpy().tolist())
-            all_chunk_counts.extend(chunk_cnt_cpu.numpy().tolist())
+            all_labels.extend(labels_cpu.numpy().tolist())
+            all_counts.extend(counts_cpu.numpy().tolist())
 
-    raw_probs  = np.array(all_probs)   # (N, 4)
-    raw_labels = np.array(all_labels)
-    raw_counts = np.array(all_chunk_counts, dtype=int)
+    return np.array(all_probs), np.array(all_labels), np.array(all_counts, dtype=int)
 
-    doc_probs: list[np.ndarray] = []
-    doc_labels: list[int]       = []
+
+def _aggregate_chunks(raw_probs: np.ndarray, raw_labels: np.ndarray, raw_counts: np.ndarray):
+    """Mean-pool chunks belonging to same document."""
+    doc_probs, doc_labels = [], []
     i = 0
     while i < len(raw_probs):
         n = int(raw_counts[i])
         doc_probs.append(raw_probs[i:i + n].mean(axis=0))
         doc_labels.append(int(raw_labels[i]))
         i += n
+    return np.array(doc_probs), np.array(doc_labels)
 
-    probs_arr  = np.array(doc_probs)
-    labels_arr = np.array(doc_labels)
-    preds_arr  = np.argmax(probs_arr, axis=1)
+
+def _calibrate_biases(probs_arr: np.ndarray, labels_arr: np.ndarray) -> tuple[float, float]:
+    """
+    在 val set 上 2D grid search Not Clear (class 1) 和 Misleading (class 2) 的機率偏移量，
+    最大化 macro-F1。返回 (nc_bias, ml_bias)。
+    """
+    best_f1, best_nc, best_ml = 0.0, 0.0, 0.0
+    for nc_bias in np.arange(0.0, 0.5, 0.025):
+        for ml_bias in np.arange(0.0, 0.5, 0.025):
+            adj = probs_arr.copy()
+            adj[:, 1] += nc_bias
+            adj[:, 2] += ml_bias
+            preds = np.argmax(adj, axis=1)
+            f1 = f1_score(labels_arr, preds, average="macro", zero_division=0)
+            if f1 > best_f1:
+                best_f1, best_nc, best_ml = f1, nc_bias, ml_bias
+    print(f"[Calibration] nc_bias={best_nc:.3f}  ml_bias={best_ml:.3f}  macro-F1={best_f1:.4f}")
+    return best_nc, best_ml
+
+
+def evaluate_final_metrics(
+    model, eval_dataset: ESGDataset, val_dataset: ESGDataset,
+    collator, device: torch.device
+) -> dict:
+    # run inference on eval (val+test)
+    raw_probs, raw_labels, raw_counts = _run_inference(model, eval_dataset, collator, device)
+    probs_arr, labels_arr = _aggregate_chunks(raw_probs, raw_labels, raw_counts)
+
+    # calibrate thresholds using val set only
+    val_probs, val_labels, val_counts = _run_inference(model, val_dataset, collator, device)
+    vp_arr, vl_arr = _aggregate_chunks(val_probs, val_labels, val_counts)
+    nc_bias, ml_bias = _calibrate_biases(vp_arr, vl_arr)
+
+    # apply calibration to full eval set
+    adj_probs = probs_arr.copy()
+    adj_probs[:, 1] += nc_bias
+    adj_probs[:, 2] += ml_bias
+    preds_arr = np.argmax(adj_probs, axis=1)
 
     f1_macro = float(f1_score(labels_arr, preds_arr, average="macro", zero_division=0))
     f1_per   = f1_score(labels_arr, preds_arr, average=None, zero_division=0, labels=[0, 1, 2, 3]).tolist()
+    pr_per   = precision_score(labels_arr, preds_arr, average=None, zero_division=0, labels=[0, 1, 2, 3]).tolist()
+    rc_per   = recall_score   (labels_arr, preds_arr, average=None, zero_division=0, labels=[0, 1, 2, 3]).tolist()
+    acc      = float((preds_arr == labels_arr).mean())
+
+    print(f"\n  Accuracy : {acc:.4f}")
+    print(f"  Macro-F1 : {f1_macro:.4f}")
+    print(f"  {'Class':<12} {'Precision':>10} {'Recall':>10} {'F1':>8}")
+    for i, name in enumerate(["Clear", "Not Clear", "Misleading", "N/A"]):
+        print(f"  {name:<12} {pr_per[i]:>10.4f} {rc_per[i]:>10.4f} {f1_per[i]:>8.4f}")
 
     return {
         "task3_macro_f1":      round(f1_macro,   4),
+        "task3_acc":           round(acc,         4),
         "task3_f1_clear":      round(f1_per[0],  4),
         "task3_f1_not_clear":  round(f1_per[1],  4),
         "task3_f1_misleading": round(f1_per[2],  4),
         "task3_f1_na":         round(f1_per[3],  4),
+        "not_clear_bias":      round(nc_bias,     4),
+        "misleading_bias":     round(ml_bias,     4),
     }
 
 
@@ -323,40 +388,58 @@ def _upsample_hard_negatives(
     train_dataset: ESGDataset,
     collator,
     device: torch.device,
-    hn_threshold: float = 0.3,
-    upsample_factor: int = 5,
+    mislead_factor: int   = 10,
+    not_clear_factor: int = 5,
+    clear_na_factor: int  = 4,
+    hn_threshold: float   = 0.35,
 ) -> ESGDataset:
-    """Duplicate Clear samples that the model confuses with Not Clear or Misleading."""
-    loader = DataLoader(train_dataset, batch_size=32, collate_fn=collator, shuffle=False)
-    all_probs: list[list] = []
-    all_labels: list[int] = []
+    """
+    - ALL Misleading × mislead_factor
+    - Not Clear 被誤判為 Clear 或 N/A × not_clear_factor
+    - Clear 被誤判為 N/A × clear_na_factor（解決 41 筆 Clear→N/A 誤判）
+    """
+    raw_probs, raw_labels, _ = _run_inference(model, train_dataset, collator, device)
+    all_probs  = raw_probs.tolist()
+    all_labels = raw_labels.tolist()
 
-    model.eval()
-    with torch.no_grad():
-        for batch in loader:
-            labels_cpu = batch.pop("labels3").cpu()
-            batch.pop("chunk_count", None)
-            batch   = {k: v.to(device) for k, v in batch.items()}
-            outputs = model(**batch)
-            probs   = torch.softmax(outputs["logits3"].cpu(), dim=-1)
-            all_probs.extend(probs.numpy().tolist())
-            all_labels.extend(labels_cpu.numpy().tolist())
-
-    # Hard negatives: Clear (0) samples where model gives high P(Not Clear) + P(Misleading)
-    hard_neg_idx = [
-        i for i, (p, l) in enumerate(zip(all_probs, all_labels))
-        if l == 0 and (p[1] + p[2]) >= hn_threshold
+    # 所有 Misleading 樣本
+    mislead_idx = [i for i, l in enumerate(all_labels) if l == 2]
+    extra_mislead = [
+        train_dataset.samples[i]
+        for i in mislead_idx
+        for _ in range(mislead_factor - 1)
     ]
-    print(f"[HNM] {len(hard_neg_idx)} hard negatives (Clear, P(NotClear+Mislead)>={hn_threshold:.2f}) → "
-          f"upsampled ×{upsample_factor}")
+    print(f"[HNM] {len(mislead_idx)} Misleading → ×{mislead_factor}")
 
-    extra = [train_dataset.samples[i] for i in hard_neg_idx for _ in range(upsample_factor - 1)]
+    # Not Clear 被誤判為 Clear 或 N/A
+    nc_hard_idx = [
+        i for i, (p, l) in enumerate(zip(all_probs, all_labels))
+        if l == 1 and (p[0] >= hn_threshold or p[3] >= hn_threshold)
+    ]
+    extra_nc = [
+        train_dataset.samples[i]
+        for i in nc_hard_idx
+        for _ in range(not_clear_factor - 1)
+    ]
+    print(f"[HNM] {len(nc_hard_idx)} Not Clear hard (→Clear/N/A) → ×{not_clear_factor}")
+
+    # Clear 被誤判為 N/A
+    clear_na_idx = [
+        i for i, (p, l) in enumerate(zip(all_probs, all_labels))
+        if l == 0 and p[3] >= hn_threshold
+    ]
+    extra_clear = [
+        train_dataset.samples[i]
+        for i in clear_na_idx
+        for _ in range(clear_na_factor - 1)
+    ]
+    print(f"[HNM] {len(clear_na_idx)} Clear hard (→N/A) → ×{clear_na_factor}")
 
     aug: ESGDataset = ESGDataset.__new__(ESGDataset)
     aug.tokenizer  = train_dataset.tokenizer
     aug.chunk_size = train_dataset.chunk_size
     aug.overlap    = train_dataset.overlap
-    aug.samples    = train_dataset.samples + extra
+    aug.samples    = train_dataset.samples + extra_mislead + extra_nc + extra_clear
     print(f"[HNM] Dataset size: {len(train_dataset)} → {len(aug)}")
     return aug
 
@@ -424,6 +507,7 @@ def main():
 
     train_dataset = ESGDataset(TRAIN_FILE_PATH, tokenizer)
     eval_dataset  = ESGDataset(EVAL_FILE_PATH,  tokenizer)
+    val_dataset   = ESGDataset(VAL_FILE_PATH,   tokenizer)
 
     trainer = ESGTrainer(
         model=model,
@@ -442,17 +526,17 @@ def main():
 
     aug_train = _upsample_hard_negatives(
         trainer.model, train_dataset, esg_collator, device,
-        hn_threshold=0.3, upsample_factor=5,
+        mislead_factor=10, not_clear_factor=5, clear_na_factor=4, hn_threshold=0.35,
     )
     hnm_output = OUTPUT_DIR + "_hnm"
     trainer2 = ESGTrainer(
         model=trainer.model,
-        args=_training_args(hnm_output, epochs=3, lr=5e-6),
+        args=_training_args(hnm_output, epochs=5, lr=5e-6),
         train_dataset=aug_train,
         eval_dataset=eval_dataset,
         data_collator=esg_collator,
         compute_metrics=compute_metrics,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=3)],
     )
     trainer2.train()
     # ── End Phase 2 ────────────────────────────────────────────────────────
@@ -465,14 +549,24 @@ def main():
     final_model = trainer2.model.eval()
     final_model.to(device)
 
-    metrics = evaluate_final_metrics(final_model, eval_dataset, esg_collator, device)
+    metrics = evaluate_final_metrics(
+        final_model, eval_dataset, val_dataset, esg_collator, device
+    )
 
+    # save calibration bias alongside model
     with open(os.path.join(OUTPUT_DIR, "final_metrics.json"), "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
 
+    bias_cfg = {
+        "not_clear_bias":  metrics["not_clear_bias"],
+        "misleading_bias": metrics["misleading_bias"],
+    }
+    with open(os.path.join(OUTPUT_DIR, "threshold_config.json"), "w", encoding="utf-8") as f:
+        json.dump(bias_cfg, f, indent=2)
+
     print(f"\nTask 3 final metrics:")
     for k, v in metrics.items():
-        print(f"  {k}: {v:.4f}")
+        print(f"  {k}: {v}")
     print("Done.")
 
 
