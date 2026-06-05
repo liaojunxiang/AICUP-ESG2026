@@ -77,7 +77,7 @@ class ESGDataset(Dataset):
                     image_raw = item.get("extract_image_raw", "")
                     label1    = _parse_label1(item.get("task1", 0))
 
-                    text   = f"[CLS] 判斷：以下ESG文字是否包含具體承諾？類別: {esg_type} | 文字: {data} | [EVIDENCE] {image_raw} [SEP]"
+                    text   = f"判斷：以下ESG文字是否包含具體承諾？原文: {image_raw} 摘要: {data} 類別: {esg_type}"
                     chunks = self._sliding_window(text)
                     n      = len(chunks)
 
@@ -134,9 +134,10 @@ class ESGModel(BertPreTrainedModel):
 
     def __init__(self, config: BertConfig):
         super().__init__(config)
-        self.bert       = BertModel(config)
-        self.dropout    = nn.Dropout(config.hidden_dropout_prob)
-        self.classifier = nn.Linear(config.hidden_size, 2)   # No / Yes
+        self.bert         = BertModel(config)
+        self.dropout_low  = nn.Dropout(0.1)
+        self.dropout_high = nn.Dropout(0.3)
+        self.classifier   = nn.Linear(config.hidden_size * 2, 2)   # No / Yes
         self.init_weights()
 
     @staticmethod
@@ -145,13 +146,17 @@ class ESGModel(BertPreTrainedModel):
         return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
 
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
-        outputs = self.bert(
+        outputs  = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
-        return {"logits1": self.classifier(pooled)}
+        cls_rep  = outputs.last_hidden_state[:, 0, :]
+        mean_rep = self._mean_pool(outputs.last_hidden_state, attention_mask)
+        pooled   = torch.cat([cls_rep, mean_rep], dim=-1)
+        logits   = (self.classifier(self.dropout_low(pooled)) +
+                    self.classifier(self.dropout_high(pooled))) / 2.0
+        return {"logits1": logits}
 
 
 def esg_collator(features: list[dict]) -> dict:
@@ -231,6 +236,27 @@ class ESGTrainer(Trainer):
         if self.train_dataset is None:
             return None
         return _make_weighted_sampler(self.train_dataset)
+
+    def create_optimizer(self):
+        no_decay   = {"bias", "LayerNorm.weight"}
+        num_layers = self.model.bert.config.num_hidden_layers
+        decay      = 0.95
+        param_groups = []
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if "embeddings" in name:
+                layer_idx = 0
+            elif "encoder.layer." in name:
+                layer_idx = int(name.split("encoder.layer.")[1].split(".")[0]) + 1
+            else:
+                layer_idx = num_layers + 1
+            lr_mult = decay ** (num_layers + 1 - layer_idx)
+            wd = 0.0 if any(nd in name for nd in no_decay) else self.args.weight_decay
+            param_groups.append({"params": [param], "lr": self.args.learning_rate * lr_mult, "weight_decay": wd})
+        from torch.optim import AdamW
+        self.optimizer = AdamW(param_groups, eps=1e-8)
+        return self.optimizer
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         labels1      = inputs.get("labels1")
@@ -400,7 +426,6 @@ def main():
     resolved, is_local = _resolve_model_path(MODEL_NAME)
     tokenizer = BertTokenizer.from_pretrained(resolved, local_files_only=is_local)
     original_vocab_size = len(tokenizer)
-    tokenizer.add_special_tokens({"additional_special_tokens": ["[EVIDENCE]"]})
     new_tokens = [t for t in ESG_KEYWORDS if t not in tokenizer.vocab]
     if new_tokens:
         tokenizer.add_tokens(new_tokens)
@@ -408,7 +433,7 @@ def main():
     has_new_tokens = len(tokenizer) > original_vocab_size
 
     config = BertConfig.from_pretrained(resolved, local_files_only=is_local)
-    model  = ESGModel.from_pretrained(resolved, config=config, local_files_only=is_local)
+    model  = ESGModel.from_pretrained(resolved, config=config, local_files_only=is_local, ignore_mismatched_sizes=True)
     if has_new_tokens:
         model.resize_token_embeddings(len(tokenizer))
         print(f"Embedding layer resized → {len(tokenizer)} tokens.")

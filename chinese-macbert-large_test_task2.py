@@ -32,9 +32,10 @@ class ESGModel(BertPreTrainedModel):
 
     def __init__(self, config: BertConfig):
         super().__init__(config)
-        self.bert       = BertModel(config)
-        self.dropout    = nn.Dropout(config.hidden_dropout_prob)
-        self.classifier = nn.Linear(config.hidden_size, 3)
+        self.bert         = BertModel(config)
+        self.dropout_low  = nn.Dropout(0.1)
+        self.dropout_high = nn.Dropout(0.3)
+        self.classifier   = nn.Linear(config.hidden_size * 2, 3)
         self.init_weights()
 
     @staticmethod
@@ -43,13 +44,17 @@ class ESGModel(BertPreTrainedModel):
         return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
 
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
-        outputs = self.bert(
+        outputs  = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
-        return {"logits2": self.classifier(pooled)}
+        cls_rep  = outputs.last_hidden_state[:, 0, :]
+        mean_rep = self._mean_pool(outputs.last_hidden_state, attention_mask)
+        pooled   = torch.cat([cls_rep, mean_rep], dim=-1)
+        logits   = (self.classifier(self.dropout_low(pooled)) +
+                    self.classifier(self.dropout_high(pooled))) / 2.0
+        return {"logits2": logits}
 
 
 def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
@@ -84,6 +89,8 @@ def predict_document(
     model: ESGModel,
     tokenizer: BertTokenizer,
     text: str,
+    t_no: float = 0.20,
+    t_na: float = 0.28,
 ) -> int:
     chunks = sliding_window(text, tokenizer)
 
@@ -96,12 +103,16 @@ def predict_document(
         }
         with torch.no_grad():
             out = model(**inp)
-        probs = torch.softmax(out["logits2"].cpu(), dim=-1)  # (batch, 3)
+        probs = torch.softmax(out["logits2"].cpu(), dim=-1)
         all_probs.append(probs)
 
-    stacked    = torch.cat(all_probs, dim=0)    # (n_chunks, 3)
-    mean_probs = stacked.mean(dim=0)            # (3,)
-    return int(mean_probs.argmax().item())
+    stacked = torch.cat(all_probs, dim=0)
+    p       = stacked.mean(dim=0).numpy()   # (3,)
+    if p[1] >= t_no:   # No first (higher precision, lower threshold)
+        return 1
+    if p[0] >= t_na:   # N/A second
+        return 0
+    return 2           # Yes default
 
 
 _T2_STR  = {0: "N/A", 1: "No", 2: "Yes"}
@@ -120,6 +131,16 @@ def main():
     config    = BertConfig.from_pretrained(MODEL_DIR)
     model     = ESGModel.from_pretrained(MODEL_DIR, config=config).to(DEVICE).eval()
 
+    # 讀取訓練時 grid-search 到的最佳閾值，找不到則用保守預設值
+    metrics_path = os.path.join(MODEL_DIR, "final_metrics.json")
+    t_no, t_na = 0.20, 0.28
+    if os.path.exists(metrics_path):
+        with open(metrics_path, encoding="utf-8") as _f:
+            _m = json.load(_f)
+        t_no = _m.get("threshold_no", t_no)
+        t_na = _m.get("threshold_na", t_na)
+    print(f"[Threshold] t_no={t_no:.2f}  t_na={t_na:.2f}")
+
     records = []
     with open(TEST_FILE_PATH, "r", encoding="utf-8") as f:
         for line in f:
@@ -132,9 +153,9 @@ def main():
         esg_type  = item.get("ESG_Type", "")
         data      = item.get("data", "")
         image_raw = item.get("extract_image_raw", "")
-        text      = f"[CLS] 判斷：以下ESG承諾是否附有具體執行計畫或支持佐證？類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
+        text      = f"判斷：以下ESG承諾是否附有具體執行計畫或支持佐證？原文: {image_raw} 摘要: {data} 類別: {esg_type}"
 
-        p2  = predict_document(model, tokenizer, text)
+        p2  = predict_document(model, tokenizer, text, t_no=t_no, t_na=t_na)
         gt2 = _parse_gt2(item.get("task2"))
         results.append({"item": item, "p2": p2, "gt2": gt2})
 

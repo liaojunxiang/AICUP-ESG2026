@@ -32,9 +32,10 @@ class ESGModel(BertPreTrainedModel):
 
     def __init__(self, config: BertConfig):
         super().__init__(config)
-        self.bert       = BertModel(config)
-        self.dropout    = nn.Dropout(config.hidden_dropout_prob)
-        self.classifier = nn.Linear(config.hidden_size, 2)
+        self.bert         = BertModel(config)
+        self.dropout_low  = nn.Dropout(0.1)
+        self.dropout_high = nn.Dropout(0.3)
+        self.classifier   = nn.Linear(config.hidden_size * 2, 2)
         self.init_weights()
 
     @staticmethod
@@ -43,13 +44,17 @@ class ESGModel(BertPreTrainedModel):
         return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
 
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
-        outputs = self.bert(
+        outputs  = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
-        return {"logits1": self.classifier(pooled)}
+        cls_rep  = outputs.last_hidden_state[:, 0, :]
+        mean_rep = self._mean_pool(outputs.last_hidden_state, attention_mask)
+        pooled   = torch.cat([cls_rep, mean_rep], dim=-1)
+        logits   = (self.classifier(self.dropout_low(pooled)) +
+                    self.classifier(self.dropout_high(pooled))) / 2.0
+        return {"logits1": logits}
 
 
 def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
@@ -142,7 +147,7 @@ def main():
         esg_type  = item.get("ESG_Type", "")
         data      = item.get("data", "")
         image_raw = item.get("extract_image_raw", "")
-        text      = f"[CLS] 判斷：以下ESG文字是否包含具體承諾？類別: {esg_type} | 文字: {data} | [EVIDENCE] {image_raw} [SEP]"
+        text      = f"判斷：以下ESG文字是否包含具體承諾？原文: {image_raw} 摘要: {data} 類別: {esg_type}"
 
         p1  = predict_document(model, tokenizer, text, threshold)
         gt1 = _parse_gt1(item.get("task1"))

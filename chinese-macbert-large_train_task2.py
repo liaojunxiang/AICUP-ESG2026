@@ -40,11 +40,9 @@ OUTPUT_DIR  = "./esg_macbert_task2_output"
 CHUNK_SIZE    = 512
 CHUNK_OVERLAP = 50
 
-# N/A=0, No=1, Yes=2
-TASK2_WEIGHTS = torch.tensor([2.0, 4.0, 1.0])
-FOCAL_GAMMA   = 2.5
-MARGIN        = 0.2
-NUM_EPOCHS    = 10
+# N/A=0, No=1, Yes=2  (Sampler 負責平衡分布，weights 提供額外梯度訊號)
+TASK2_WEIGHTS = torch.tensor([4.0, 6.0, 1.0])
+NUM_EPOCHS    = 15
 
 _LABEL2_MAP = {"": 0, "n/a": 0, "0": 0, "no": 1, "1": 1, "yes": 2, "2": 2}
 
@@ -78,7 +76,7 @@ class ESGDataset(Dataset):
                     image_raw = item.get("extract_image_raw", "")
                     label2    = _parse_label2(item.get("task2", 0))
 
-                    text   = f"[CLS] 判斷：以下ESG承諾是否附有具體執行計畫或支持佐證？類別: {esg_type} | 承諾內容: {data} | [EVIDENCE] {image_raw} [SEP]"
+                    text   = f"判斷：以下ESG承諾是否附有具體執行計畫或支持佐證？原文: {image_raw} 摘要: {data} 類別: {esg_type}"
                     chunks = self._sliding_window(text)
                     n      = len(chunks)
 
@@ -135,9 +133,11 @@ class ESGModel(BertPreTrainedModel):
 
     def __init__(self, config: BertConfig):
         super().__init__(config)
-        self.bert       = BertModel(config)
-        self.dropout    = nn.Dropout(config.hidden_dropout_prob)
-        self.classifier = nn.Linear(config.hidden_size, 3)   # N/A / No / Yes
+        self.bert         = BertModel(config)
+        self.dropout_low  = nn.Dropout(0.1)
+        self.dropout_high = nn.Dropout(0.3)
+        # CLS token + mean pool concatenated → hidden_size * 2
+        self.classifier   = nn.Linear(config.hidden_size * 2, 3)
         self.init_weights()
 
     @staticmethod
@@ -146,13 +146,18 @@ class ESGModel(BertPreTrainedModel):
         return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
 
     def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
-        outputs = self.bert(
+        outputs  = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
         )
-        pooled = self.dropout(self._mean_pool(outputs.last_hidden_state, attention_mask))
-        return {"logits2": self.classifier(pooled)}
+        cls_rep  = outputs.last_hidden_state[:, 0, :]
+        mean_rep = self._mean_pool(outputs.last_hidden_state, attention_mask)
+        pooled   = torch.cat([cls_rep, mean_rep], dim=-1)
+        # Multi-sample dropout: average two dropout masks for regularization
+        logits   = (self.classifier(self.dropout_low(pooled)) +
+                    self.classifier(self.dropout_high(pooled))) / 2.0
+        return {"logits2": logits}
 
 
 def esg_collator(features: list[dict]) -> dict:
@@ -170,11 +175,7 @@ def _make_weighted_sampler(dataset: ESGDataset) -> WeightedRandomSampler:
     counts = np.bincount(labels, minlength=3).astype(float)
     weights_per_class = 1.0 / np.where(counts == 0, 1.0, counts)
     sample_weights = torch.tensor([weights_per_class[l] for l in labels], dtype=torch.float)
-    return WeightedRandomSampler(
-        weights=sample_weights,
-        num_samples=len(sample_weights),
-        replacement=True,
-    )
+    return WeightedRandomSampler(weights=sample_weights, num_samples=len(sample_weights), replacement=True)
 
 
 def compute_metrics(eval_pred):
@@ -193,36 +194,19 @@ def compute_metrics(eval_pred):
     }
 
 
-def _focal_loss(
-    logits: torch.Tensor,
-    labels: torch.Tensor,
-    weight: torch.Tensor | None = None,
-    gamma: float = FOCAL_GAMMA,
-    margin: float = MARGIN,
-) -> torch.Tensor:
-    if margin > 0.0:
-        one_hot = torch.zeros_like(logits).scatter_(1, labels.unsqueeze(1), 1.0)
-        logits  = logits - margin * one_hot
-    log_probs = torch.log_softmax(logits, dim=-1)
-    pt        = torch.exp(log_probs).gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
-    log_pt    = log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
-    focal_w   = (1.0 - pt) ** gamma
-    if weight is not None:
-        focal_w = weight[labels] * focal_w
-    return -(focal_w * log_pt)
-
-
 def _weighted_loss(
     logits2: torch.Tensor,
     labels2: torch.Tensor,
     chunk_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     device = logits2.device
-    loss   = _focal_loss(logits2, labels2, weight=TASK2_WEIGHTS.to(device))
-
+    loss   = nn.functional.cross_entropy(
+        logits2, labels2,
+        weight=TASK2_WEIGHTS.to(device),
+        reduction="none",
+    )
     if chunk_counts is not None:
         loss = loss * (1.0 / chunk_counts.float().to(device))
-
     return loss.mean()
 
 
@@ -232,6 +216,33 @@ class ESGTrainer(Trainer):
         if self.train_dataset is None:
             return None
         return _make_weighted_sampler(self.train_dataset)
+
+    def create_optimizer(self):
+        no_decay   = {"bias", "LayerNorm.weight"}
+        num_layers = self.model.bert.config.num_hidden_layers
+        decay      = 0.95
+
+        param_groups = []
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if "embeddings" in name:
+                layer_idx = 0
+            elif "encoder.layer." in name:
+                layer_idx = int(name.split("encoder.layer.")[1].split(".")[0]) + 1
+            else:
+                layer_idx = num_layers + 1  # classifier / pooler
+            lr_mult = decay ** (num_layers + 1 - layer_idx)
+            wd = 0.0 if any(nd in name for nd in no_decay) else self.args.weight_decay
+            param_groups.append({
+                "params": [param],
+                "lr": self.args.learning_rate * lr_mult,
+                "weight_decay": wd,
+            })
+
+        from torch.optim import AdamW
+        self.optimizer = AdamW(param_groups, eps=1e-8)
+        return self.optimizer
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         labels2      = inputs.get("labels2")
@@ -259,6 +270,26 @@ class ESGTrainer(Trainer):
         logits = outputs["logits2"].detach()
         labels = labels2.detach() if labels2 is not None else None
         return (loss, logits, labels)
+
+
+def _find_optimal_thresholds(
+    probs: np.ndarray, labels: np.ndarray
+) -> tuple[float, float]:
+    """2D grid-search (t_no, t_na): No checked first, then N/A, else Yes."""
+    best_f1, best = 0.0, (0.20, 0.28)
+    grid = np.arange(0.05, 0.65, 0.05)
+    for t_no in grid:
+        for t_na in grid:
+            preds = [
+                1 if p[1] >= t_no else (0 if p[0] >= t_na else 2)
+                for p in probs
+            ]
+            f1 = f1_score(labels, preds, average="macro", zero_division=0)
+            if f1 > best_f1:
+                best_f1 = f1
+                best    = (float(t_no), float(t_na))
+    print(f"[Threshold] t_no={best[0]:.2f}, t_na={best[1]:.2f} → macro-F1={best_f1:.4f}")
+    return best
 
 
 def evaluate_final_metrics(
@@ -298,16 +329,36 @@ def evaluate_final_metrics(
 
     probs_arr  = np.array(doc_probs)   # (D, 3)
     labels_arr = np.array(doc_labels)
-    preds_arr  = np.argmax(probs_arr, axis=1)
 
-    f1_macro = float(f1_score(labels_arr, preds_arr, average="macro", zero_division=0))
-    f1_per   = f1_score(labels_arr, preds_arr, average=None, zero_division=0, labels=[0, 1, 2]).tolist()
+    # Argmax baseline
+    preds_argmax = np.argmax(probs_arr, axis=1)
+    f1_argmax    = float(f1_score(labels_arr, preds_argmax, average="macro", zero_division=0))
+
+    # 2D threshold-calibrated: No first, then N/A
+    t_no, t_na = _find_optimal_thresholds(probs_arr, labels_arr)
+    preds_thresh = np.array([
+        1 if p[1] >= t_no else (0 if p[0] >= t_na else 2)
+        for p in probs_arr
+    ])
+    f1_thresh = float(f1_score(labels_arr, preds_thresh, average="macro", zero_division=0))
+
+    if f1_thresh >= f1_argmax:
+        preds_arr = preds_thresh
+        f1_macro  = f1_thresh
+    else:
+        preds_arr = preds_argmax
+        f1_macro  = f1_argmax
+        t_no, t_na = 0.5, 0.5  # effectively argmax
+
+    f1_per = f1_score(labels_arr, preds_arr, average=None, zero_division=0, labels=[0, 1, 2]).tolist()
 
     return {
         "task2_macro_f1": round(f1_macro, 4),
         "task2_f1_na":    round(f1_per[0], 4),
         "task2_f1_no":    round(f1_per[1], 4),
         "task2_f1_yes":   round(f1_per[2], 4),
+        "threshold_no":   round(t_no, 2),
+        "threshold_na":   round(t_na, 2),
     }
 
 
@@ -336,14 +387,20 @@ def _upsample_hard_negatives(
             all_labels.extend(labels_cpu.numpy().tolist())
 
     # Hard negatives: No (1) samples where model gives high P(Yes=2)
-    hard_neg_idx = [
+    hard_no_idx = [
         i for i, (p, l) in enumerate(zip(all_probs, all_labels))
         if l == 1 and p[2] >= hn_threshold
     ]
-    print(f"[HNM] {len(hard_neg_idx)} hard negatives (No, P(Yes)>={hn_threshold:.2f}) → "
-          f"upsampled ×{upsample_factor}")
+    # Also: N/A (0) samples misclassified as Yes (2)
+    hard_na_idx = [
+        i for i, (p, l) in enumerate(zip(all_probs, all_labels))
+        if l == 0 and p[2] >= hn_threshold
+    ]
+    print(f"[HNM] {len(hard_no_idx)} No→Yes hard negatives → ×{upsample_factor}")
+    print(f"[HNM] {len(hard_na_idx)} N/A→Yes hard negatives → ×{upsample_factor // 2}")
 
-    extra = [train_dataset.samples[i] for i in hard_neg_idx for _ in range(upsample_factor - 1)]
+    extra = [train_dataset.samples[i] for i in hard_no_idx for _ in range(upsample_factor - 1)]
+    extra += [train_dataset.samples[i] for i in hard_na_idx for _ in range(upsample_factor - 1)]
 
     aug: ESGDataset = ESGDataset.__new__(ESGDataset)
     aug.tokenizer  = train_dataset.tokenizer
@@ -381,7 +438,7 @@ def _training_args(output_dir: str, epochs: int, lr: float) -> TrainingArguments
         per_device_train_batch_size=8,
         per_device_eval_batch_size=16,
         gradient_accumulation_steps=2,
-        learning_rate=lr,
+        learning_rate=lr,  # base LR; lower layers scaled by layer-wise decay
         lr_scheduler_type="cosine",
         warmup_ratio=0.1,
         weight_decay=0.01,
@@ -402,7 +459,6 @@ def main():
     resolved, is_local = _resolve_model_path(MODEL_NAME)
     tokenizer = BertTokenizer.from_pretrained(resolved, local_files_only=is_local)
     original_vocab_size = len(tokenizer)
-    tokenizer.add_special_tokens({"additional_special_tokens": ["[EVIDENCE]"]})
     new_tokens = [t for t in ESG_KEYWORDS if t not in tokenizer.vocab]
     if new_tokens:
         tokenizer.add_tokens(new_tokens)
@@ -410,7 +466,7 @@ def main():
     has_new_tokens = len(tokenizer) > original_vocab_size
 
     config = BertConfig.from_pretrained(resolved, local_files_only=is_local)
-    model  = ESGModel.from_pretrained(resolved, config=config, local_files_only=is_local)
+    model  = ESGModel.from_pretrained(resolved, config=config, local_files_only=is_local, ignore_mismatched_sizes=True)
     if has_new_tokens:
         model.resize_token_embeddings(len(tokenizer))
         print(f"Embedding layer resized → {len(tokenizer)} tokens.")
@@ -420,12 +476,12 @@ def main():
 
     trainer = ESGTrainer(
         model=model,
-        args=_training_args(OUTPUT_DIR, NUM_EPOCHS, lr=2e-5),
+        args=_training_args(OUTPUT_DIR, NUM_EPOCHS, lr=3e-5),
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         data_collator=esg_collator,
         compute_metrics=compute_metrics,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=3)],
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=5)],
     )
     trainer.train()
 
@@ -435,7 +491,7 @@ def main():
 
     aug_train = _upsample_hard_negatives(
         trainer.model, train_dataset, esg_collator, device,
-        hn_threshold=0.3, upsample_factor=5,
+        hn_threshold=0.2, upsample_factor=5,
     )
     hnm_output = OUTPUT_DIR + "_hnm"
     trainer2 = ESGTrainer(
@@ -445,7 +501,7 @@ def main():
         eval_dataset=eval_dataset,
         data_collator=esg_collator,
         compute_metrics=compute_metrics,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=5)],
     )
     trainer2.train()
     # ── End Phase 2 ────────────────────────────────────────────────────────
