@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//c/ProgramData/miniconda3/**)",
+      "Bash(\"C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe\" \"c:\\\\Users\\\\liaojunxiang\\\\Desktop\\\\ESG_AICUP2026\\\\analyze_keywords.py\")",
+      "Bash('C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe' -c ' *)"
+    ]
+  }
+}
