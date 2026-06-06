@@ -55,3 +55,8 @@ esg_macbert_task1_predictions/
 esg_macbert_task1_output_hnm/
 esg_macbert_task4_predictions/
 esg_macbert_task4_output_hnm/
+esg_longformer_task1_output/
+esg_longformer_task2_output/
+esg_longformer_task3_output/
+esg_longformer_task4_output/
+esg_longformer_task1_output_hnm/
