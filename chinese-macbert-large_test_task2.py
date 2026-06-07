@@ -16,7 +16,7 @@ OUTPUT_DIR     = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\predictions\task2
 DEVICE         = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 CHUNK_SIZE    = 512
-CHUNK_OVERLAP = 50
+CHUNK_OVERLAP = 96
 BATCH_SIZE    = 32
 
 
@@ -35,7 +35,8 @@ class ESGModel(BertPreTrainedModel):
         self.bert         = BertModel(config)
         self.dropout_low  = nn.Dropout(0.1)
         self.dropout_high = nn.Dropout(0.3)
-        self.classifier   = nn.Linear(config.hidden_size * 2, 3)
+        num_classes = getattr(config, "num_labels2", 3)
+        self.classifier   = nn.Linear(config.hidden_size * 2, num_classes)
         self.init_weights()
 
     @staticmethod
@@ -57,20 +58,32 @@ class ESGModel(BertPreTrainedModel):
         return {"logits2": logits}
 
 
-def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
-    token_ids   = tokenizer.encode(text, add_special_tokens=False)
-    cls_id      = tokenizer.cls_token_id
-    sep_id      = tokenizer.sep_token_id
-    pad_id      = tokenizer.pad_token_id
-    content_len = CHUNK_SIZE - 2
-    stride      = content_len - CHUNK_OVERLAP
+def sliding_window_with_prefix(
+    prefix: str, body: str, tokenizer: BertTokenizer
+) -> list[dict]:
+    prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+    body_ids   = tokenizer.encode(body,   add_special_tokens=False)
 
-    chunks, pos = [], 0
+    cls_id = tokenizer.cls_token_id
+    sep_id = tokenizer.sep_token_id
+    pad_id = tokenizer.pad_token_id
+
+    max_body_len = CHUNK_SIZE - 2 - len(prefix_ids)
+    if max_body_len <= 32:
+        prefix_ids   = prefix_ids[: CHUNK_SIZE // 3]
+        max_body_len = CHUNK_SIZE - 2 - len(prefix_ids)
+
+    stride = max_body_len - CHUNK_OVERLAP
+    if stride <= 0:
+        stride = max(1, max_body_len)
+
+    chunks: list[dict] = []
+    pos = 0
     while True:
-        segment = token_ids[pos: pos + content_len]
-        raw_ids = [cls_id] + segment + [sep_id]
-        seq_len = len(raw_ids)
-        pad_len = CHUNK_SIZE - seq_len
+        body_segment = body_ids[pos: pos + max_body_len]
+        raw_ids  = [cls_id] + prefix_ids + body_segment + [sep_id]
+        seq_len  = len(raw_ids)
+        pad_len  = CHUNK_SIZE - seq_len
 
         chunks.append({
             "input_ids":      torch.tensor(raw_ids + [pad_id] * pad_len, dtype=torch.long),
@@ -78,23 +91,42 @@ def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
             "token_type_ids": torch.zeros(CHUNK_SIZE, dtype=torch.long),
         })
 
-        if pos + content_len >= len(token_ids):
+        if pos + max_body_len >= len(body_ids):
             break
         pos += stride
 
     return chunks
 
 
+def _topk_mean_pool(chunk_probs: np.ndarray, k: int = 2) -> np.ndarray:
+    k = min(k, len(chunk_probs))
+    scores = np.array([np.sort(chunk_probs[:, c])[-k:].mean() for c in range(chunk_probs.shape[1])])
+    return scores / scores.sum()
+
+
+def _apply_rule(rule: str, p: np.ndarray, t_no: float, t_na: float) -> int:
+    if rule == "rule1":
+        return 1 if p[1] >= t_no else (0 if p[0] >= t_na else 2)
+    elif rule == "rule2":
+        return 0 if p[0] >= t_na else (1 if p[1] >= t_no else 2)
+    elif rule == "rule3":
+        return 1 if p[1] >= t_no else (0 if p[0] >= t_na else int(np.argmax(p)))
+    else:  # "argmax" or unknown
+        return int(np.argmax(p))
+
+
 def predict_document(
     model: ESGModel,
     tokenizer: BertTokenizer,
-    text: str,
+    prefix: str,
+    body: str,
+    rule: str  = "rule3",
     t_no: float = 0.20,
     t_na: float = 0.28,
 ) -> int:
-    chunks = sliding_window(text, tokenizer)
+    chunks = sliding_window_with_prefix(prefix, body, tokenizer)
 
-    all_probs = []
+    all_probs: list[np.ndarray] = []
     for i in range(0, len(chunks), BATCH_SIZE):
         batch = chunks[i: i + BATCH_SIZE]
         inp = {
@@ -103,16 +135,12 @@ def predict_document(
         }
         with torch.no_grad():
             out = model(**inp)
-        probs = torch.softmax(out["logits2"].cpu(), dim=-1)
+        probs = torch.softmax(out["logits2"].cpu(), dim=-1).numpy()
         all_probs.append(probs)
 
-    stacked = torch.cat(all_probs, dim=0)
-    p       = stacked.mean(dim=0).numpy()   # (3,)
-    if p[1] >= t_no:   # No first (higher precision, lower threshold)
-        return 1
-    if p[0] >= t_na:   # N/A second
-        return 0
-    return 2           # Yes default
+    chunk_probs = np.concatenate(all_probs, axis=0)   # (N_chunks, num_classes)
+    doc_prob    = _topk_mean_pool(chunk_probs, k=2)
+    return _apply_rule(rule, doc_prob, t_no, t_na)
 
 
 _T2_STR  = {0: "N/A", 1: "No", 2: "Yes"}
@@ -131,15 +159,16 @@ def main():
     config    = BertConfig.from_pretrained(MODEL_DIR)
     model     = ESGModel.from_pretrained(MODEL_DIR, config=config).to(DEVICE).eval()
 
-    # 讀取訓練時 grid-search 到的最佳閾值，找不到則用保守預設值
+    # Load best threshold / rule from training final_metrics.json
+    rule, t_no, t_na = "rule3", 0.20, 0.28
     metrics_path = os.path.join(MODEL_DIR, "final_metrics.json")
-    t_no, t_na = 0.20, 0.28
     if os.path.exists(metrics_path):
         with open(metrics_path, encoding="utf-8") as _f:
             _m = json.load(_f)
-        t_no = _m.get("threshold_no", t_no)
-        t_na = _m.get("threshold_na", t_na)
-    print(f"[Threshold] t_no={t_no:.2f}  t_na={t_na:.2f}")
+        rule = _m.get("decision_rule", rule)
+        t_no = _m.get("threshold_no",  t_no)
+        t_na = _m.get("threshold_na",  t_na)
+    print(f"[Inference] rule={rule}, t_no={t_no:.2f}, t_na={t_na:.2f}")
 
     records = []
     with open(TEST_FILE_PATH, "r", encoding="utf-8") as f:
@@ -153,9 +182,18 @@ def main():
         esg_type  = item.get("ESG_Type", "")
         data      = item.get("data", "")
         image_raw = item.get("extract_image_raw", "")
-        text      = f"判斷：以下ESG承諾是否附有具體執行計畫或支持佐證？原文: {image_raw} 摘要: {data} 類別: {esg_type}"
 
-        p2  = predict_document(model, tokenizer, text, t_no=t_no, t_na=t_na)
+        prefix = (
+            "任務：判斷ESG承諾是否有具體執行計畫或支持佐證。"
+            "N/A=文字沒有ESG承諾或不適用；"
+            "No=有承諾但缺少具體計畫、佐證、量化指標或執行方式；"
+            "Yes=有承諾且包含具體計畫、行動、時程、量化目標、完成狀態、查核、認證或佐證。"
+            f"摘要：{data}。"
+            f"類別：{esg_type}。"
+            "原文："
+        )
+
+        p2  = predict_document(model, tokenizer, prefix, image_raw, rule=rule, t_no=t_no, t_na=t_na)
         gt2 = _parse_gt2(item.get("task2"))
         results.append({"item": item, "p2": p2, "gt2": gt2})
 
