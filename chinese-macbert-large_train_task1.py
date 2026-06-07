@@ -19,20 +19,19 @@ os.environ.setdefault("HF_HUB_DISABLE_DISCUSSIONS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 ESG_KEYWORDS: list[str] = [
-    "持續", "推動", "導入", "承諾", "提升", "落實", "強化", "實現"
-    "達成", "執行", "減碳目標", "完成", "計畫", "2030", "改善", "淨零排放"
-    "長期", "永續報告書", "不實", "GRI", "2050", "預計", "建立", "多元共融"
-    "再生能源", "降低", "節能", "科學基礎", "節水", "已完成", "具體目標", "推進"
-    "減少", "綠能", "揭露", "投入", "SASB", "旨在", "2028", "擴大"
-    "2027", "基準年", "獨立董事", "反貪腐", "永續發展目標", "採用", "人權保障", "監測"
-    "推廣", "永續發展", "在地採購", "2029", "認證", "查核", "評估", "目標設定"
-    "甲烷", "模糊", "ESG", "碳足跡", "員工培訓", "內部控制", "太陽能"
+    "持續", "推動", "導入", "承諾", "提升", "落實", "強化", "實現",
+    "達成", "執行", "減碳目標", "完成", "計畫", "2030", "改善", "淨零排放",
+    "長期", "永續報告書", "不實", "GRI", "2050", "預計", "建立", "多元共融",
+    "再生能源", "降低", "節能", "科學基礎", "節水", "已完成", "具體目標", "推進",
+    "減少", "綠能", "揭露", "投入", "SASB", "旨在", "2028", "擴大",
+    "2027", "基準年", "獨立董事", "反貪腐", "永續發展目標", "採用", "人權保障", "監測",
+    "推廣", "永續發展", "在地採購", "2029", "認證", "查核", "評估", "目標設定",
+    "甲烷", "模糊", "ESG", "碳足跡", "員工培訓", "內部控制", "太陽能",
 ]
 
 TRAIN_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\train.jsonl"
 EVAL_FILE_PATH  = [
     r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\val.jsonl",
-    r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\test.jsonl",
 ]
 MODEL_NAME  = "hfl/chinese-macbert-large"
 OUTPUT_DIR  = "./esg_macbert_task1_output"
@@ -41,7 +40,7 @@ CHUNK_OVERLAP = 50
 
 TASK1_WEIGHTS = torch.tensor([4.0, 1.0])
 FOCAL_GAMMA   = 2.5
-MARGIN        = 0.2
+MARGIN        = 0.0
 NUM_EPOCHS    = 10
 
 _LABEL1_MAP = {"": 0, "no": 0, "0": 0, "yes": 1, "1": 1}
@@ -62,6 +61,7 @@ class ESGDataset(Dataset):
         self.chunk_size = chunk_size
         self.overlap    = overlap
         self.samples: list[dict] = []
+        self.doc_labels: list[int] = []
 
         file_paths = [file_path] if isinstance(file_path, str) else file_path
         for fp in file_paths:
@@ -76,15 +76,26 @@ class ESGDataset(Dataset):
                     image_raw = item.get("extract_image_raw", "")
                     label1    = _parse_label1(item.get("task1", 0))
 
-                    text   = f"判斷：以下ESG文字是否包含具體承諾？原文: {image_raw} 摘要: {data} 類別: {esg_type}"
-                    chunks = self._sliding_window(text)
+                    current_doc_id = len(self.doc_labels)
+                    self.doc_labels.append(label1)
+
+                    prefix = (
+                        "判斷ESG文字是否有具體承諾。"
+                        "Yes=有明確行動、時程、量化目標、完成狀態、可驗證計畫；"
+                        "No=僅願景、口號、模糊宣示。"
+                        f"摘要：{data}。"
+                        f"類別：{esg_type}。"
+                        "原文："
+                    )
+                    chunks = self._sliding_window_with_prefix(prefix, image_raw)
                     n      = len(chunks)
 
                     for chunk in chunks:
                         self.samples.append({
                             **chunk,
-                            "labels1":     torch.tensor(label1, dtype=torch.long),
-                            "chunk_count": torch.tensor(n,      dtype=torch.long),
+                            "labels1":     torch.tensor(label1,         dtype=torch.long),
+                            "chunk_count": torch.tensor(n,              dtype=torch.long),
+                            "doc_id":      torch.tensor(current_doc_id, dtype=torch.long),
                         })
 
     def _sliding_window(self, text: str) -> list[dict]:
@@ -109,6 +120,44 @@ class ESGDataset(Dataset):
             })
 
             if pos + content_len >= len(token_ids):
+                break
+            pos += stride
+
+        return chunks
+
+    def _sliding_window_with_prefix(self, prefix: str, body: str) -> list[dict]:
+        prefix_ids = self.tokenizer.encode(prefix, add_special_tokens=False)
+        body_ids   = self.tokenizer.encode(body,   add_special_tokens=False)
+
+        cls_id = self.tokenizer.cls_token_id
+        sep_id = self.tokenizer.sep_token_id
+        pad_id = self.tokenizer.pad_token_id
+
+        max_body_len = self.chunk_size - 2 - len(prefix_ids)
+
+        if max_body_len <= 32:
+            prefix_ids   = prefix_ids[: self.chunk_size // 3]
+            max_body_len = self.chunk_size - 2 - len(prefix_ids)
+
+        stride = max_body_len - self.overlap
+        if stride <= 0:
+            stride = max(1, max_body_len)
+
+        chunks: list[dict] = []
+        pos = 0
+        while True:
+            body_segment = body_ids[pos: pos + max_body_len]
+            raw_ids  = [cls_id] + prefix_ids + body_segment + [sep_id]
+            seq_len  = len(raw_ids)
+            pad_len  = self.chunk_size - seq_len
+
+            chunks.append({
+                "input_ids":      torch.tensor(raw_ids + [pad_id] * pad_len, dtype=torch.long),
+                "attention_mask": torch.tensor([1] * seq_len + [0] * pad_len, dtype=torch.long),
+                "token_type_ids": torch.zeros(self.chunk_size, dtype=torch.long),
+            })
+
+            if pos + max_body_len >= len(body_ids):
                 break
             pos += stride
 
@@ -165,6 +214,7 @@ def esg_collator(features: list[dict]) -> dict:
         "token_type_ids": torch.stack([f["token_type_ids"] for f in features]),
         "labels1":        torch.stack([f["labels1"]        for f in features]),
         "chunk_count":    torch.stack([f["chunk_count"]    for f in features]),
+        "doc_id":         torch.stack([f["doc_id"]         for f in features]),
     }
 
 
@@ -181,18 +231,47 @@ def _make_weighted_sampler(dataset: ESGDataset) -> WeightedRandomSampler:
 
 
 def compute_metrics(eval_pred):
-    logits_all, labels_all = eval_pred
+    logits_all, labels_pack = eval_pred
 
-    preds1 = np.argmax(logits_all, axis=-1)
-    f1_1   = f1_score(labels_all, preds1, average="macro", zero_division=0)
-    pr1    = precision_score(labels_all, preds1, average=None, zero_division=0, labels=[0, 1])
-    rc1    = recall_score   (labels_all, preds1, average=None, zero_division=0, labels=[0, 1])
+    labels_all = labels_pack[:, 0]
+    doc_ids    = labels_pack[:, 1]
+
+    probs = torch.softmax(torch.tensor(logits_all), dim=-1).numpy()[:, 1]
+
+    doc_prob_map: dict[int, list[float]] = {}
+    doc_label_map: dict[int, int]        = {}
+    for p, y, d in zip(probs, labels_all, doc_ids):
+        d = int(d); y = int(y)
+        doc_prob_map.setdefault(d, []).append(float(p))
+        doc_label_map[d] = y
+
+    doc_probs:  list[float] = []
+    doc_labels: list[int]   = []
+    for d in sorted(doc_prob_map.keys()):
+        doc_probs.append(max(doc_prob_map[d]))
+        doc_labels.append(doc_label_map[d])
+
+    doc_probs_arr  = np.array(doc_probs)
+    doc_labels_arr = np.array(doc_labels)
+
+    best_t, best_f1, best_preds = 0.5, 0.0, None
+    for t in np.arange(0.05, 0.96, 0.01):
+        preds = (doc_probs_arr >= t).astype(int)
+        score = f1_score(doc_labels_arr, preds, average="macro", zero_division=0)
+        if score > best_f1:
+            best_f1, best_t, best_preds = score, t, preds
+
+    preds = best_preds if best_preds is not None else (doc_probs_arr >= 0.5).astype(int)
+    f1 = best_f1
+    pr = precision_score(doc_labels_arr, preds, average=None, zero_division=0, labels=[0, 1])
+    rc = recall_score(doc_labels_arr, preds, average=None, zero_division=0, labels=[0, 1])
 
     r = lambda v: round(float(v), 4)
     return {
-        "task1_f1":      r(f1_1),
-        "t1_prec_no":    r(pr1[0]), "t1_prec_yes":   r(pr1[1]),
-        "t1_recall_no":  r(rc1[0]), "t1_recall_yes":  r(rc1[1]),
+        "task1_f1":       r(f1),
+        "best_threshold": r(best_t),
+        "t1_prec_no":     r(pr[0]), "t1_prec_yes":  r(pr[1]),
+        "t1_recall_no":   r(rc[0]), "t1_recall_yes": r(rc[1]),
     }
 
 
@@ -266,8 +345,10 @@ class ESGTrainer(Trainer):
         return (loss, outputs) if return_outputs else loss
 
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
-        inputs  = self._prepare_inputs(inputs)
-        labels1 = inputs.get("labels1")
+        inputs       = self._prepare_inputs(inputs)
+        labels1      = inputs.get("labels1")
+        doc_id       = inputs.get("doc_id")
+        chunk_counts = inputs.get("chunk_count")
 
         with torch.no_grad():
             with torch.amp.autocast("cuda", enabled=self.args.fp16 or self.args.bf16):
@@ -275,13 +356,16 @@ class ESGTrainer(Trainer):
 
         loss = None
         if labels1 is not None:
-            loss = _weighted_loss(outputs["logits1"], labels1).detach()
+            loss = _weighted_loss(outputs["logits1"], labels1, chunk_counts).detach()
 
         if prediction_loss_only:
             return (loss, None, None)
 
         logits = outputs["logits1"].detach()
-        labels = labels1.detach() if labels1 is not None else None
+        if labels1 is not None and doc_id is not None:
+            labels = torch.stack([labels1.detach(), doc_id.detach()], dim=1)
+        else:
+            labels = None
         return (loss, logits, labels)
 
 
@@ -317,7 +401,7 @@ def find_best_threshold(
     i = 0
     while i < len(raw_probs):
         n = int(raw_counts[i])
-        doc_probs.append(float(raw_probs[i:i + n].mean()))
+        doc_probs.append(float(raw_probs[i:i + n].max()))
         doc_labels.append(int(raw_labels[i]))
         i += n
 
@@ -326,9 +410,8 @@ def find_best_threshold(
 
     best_thresh, best_f1 = 0.5, 0.0
     for t in np.arange(0.05, 0.96, 0.01):
-        preds   = (probs_arr >= t).astype(int)
-        f1_per  = f1_score(labels_arr, preds, average=None, zero_division=0, labels=[0, 1])
-        score   = min(f1_per[0], f1_per[1])   # max-min: lift the weaker class without sacrificing the stronger
+        preds = (probs_arr >= t).astype(int)
+        score = f1_score(labels_arr, preds, average="macro", zero_division=0)
         if score > best_f1:
             best_f1, best_thresh = score, t
 
@@ -343,36 +426,51 @@ def _upsample_hard_negatives(
     hn_threshold: float = 0.3,
     upsample_factor: int = 5,
 ) -> ESGDataset:
-    """Run inference on training set; duplicate No samples predicted as Yes."""
     loader = DataLoader(train_dataset, batch_size=32, collate_fn=collator, shuffle=False)
-    all_probs: list[float] = []
-    all_labels: list[int]  = []
+
+    all_probs:  list[float] = []
+    all_labels: list[int]   = []
+    all_doc_ids: list[int]  = []
 
     model.eval()
     with torch.no_grad():
         for batch in loader:
-            labels_cpu = batch.pop("labels1").cpu()
+            labels_cpu  = batch.pop("labels1").cpu()
+            doc_ids_cpu = batch.pop("doc_id").cpu()
             batch.pop("chunk_count", None)
             batch   = {k: v.to(device) for k, v in batch.items()}
             outputs = model(**batch)
             probs   = torch.softmax(outputs["logits1"].cpu(), dim=-1)[:, 1]
             all_probs.extend(probs.numpy().tolist())
             all_labels.extend(labels_cpu.numpy().tolist())
+            all_doc_ids.extend(doc_ids_cpu.numpy().tolist())
 
-    hard_neg_idx = [
-        i for i, (p, l) in enumerate(zip(all_probs, all_labels))
-        if l == 0 and p >= hn_threshold
-    ]
-    print(f"[HNM] {len(hard_neg_idx)} hard negatives (No, P(Yes)>={hn_threshold:.2f}) → "
+    doc_prob_map:  dict[int, list[float]] = {}
+    doc_label_map: dict[int, int]         = {}
+    for p, y, d in zip(all_probs, all_labels, all_doc_ids):
+        d = int(d); y = int(y)
+        doc_prob_map.setdefault(d, []).append(float(p))
+        doc_label_map[d] = y
+
+    hard_doc_ids: set[int] = {
+        d for d, ps in doc_prob_map.items()
+        if doc_label_map[d] == 0 and max(ps) >= hn_threshold
+    }
+    print(f"[HNM] {len(hard_doc_ids)} hard negative docs (No, max-prob>={hn_threshold:.2f}) → "
           f"upsampled ×{upsample_factor}")
 
-    extra = [train_dataset.samples[i] for i in hard_neg_idx for _ in range(upsample_factor - 1)]
+    extra = [
+        s for s in train_dataset.samples
+        if int(s["doc_id"]) in hard_doc_ids
+        for _ in range(upsample_factor - 1)
+    ]
 
     aug: ESGDataset = ESGDataset.__new__(ESGDataset)
-    aug.tokenizer  = train_dataset.tokenizer
-    aug.chunk_size = train_dataset.chunk_size
-    aug.overlap    = train_dataset.overlap
-    aug.samples    = train_dataset.samples + extra
+    aug.tokenizer   = train_dataset.tokenizer
+    aug.chunk_size  = train_dataset.chunk_size
+    aug.overlap     = train_dataset.overlap
+    aug.doc_labels  = train_dataset.doc_labels
+    aug.samples     = train_dataset.samples + extra
     print(f"[HNM] Dataset size: {len(train_dataset)} → {len(aug)}")
     return aug
 

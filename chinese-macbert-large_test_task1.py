@@ -57,20 +57,31 @@ class ESGModel(BertPreTrainedModel):
         return {"logits1": logits}
 
 
-def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
-    token_ids   = tokenizer.encode(text, add_special_tokens=False)
-    cls_id      = tokenizer.cls_token_id
-    sep_id      = tokenizer.sep_token_id
-    pad_id      = tokenizer.pad_token_id
-    content_len = CHUNK_SIZE - 2
-    stride      = content_len - CHUNK_OVERLAP
+def sliding_window_with_prefix(prefix: str, body: str, tokenizer: BertTokenizer) -> list[dict]:
+    prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+    body_ids   = tokenizer.encode(body,   add_special_tokens=False)
 
-    chunks, pos = [], 0
+    cls_id = tokenizer.cls_token_id
+    sep_id = tokenizer.sep_token_id
+    pad_id = tokenizer.pad_token_id
+
+    max_body_len = CHUNK_SIZE - 2 - len(prefix_ids)
+
+    if max_body_len <= 32:
+        prefix_ids   = prefix_ids[: CHUNK_SIZE // 3]
+        max_body_len = CHUNK_SIZE - 2 - len(prefix_ids)
+
+    stride = max_body_len - CHUNK_OVERLAP
+    if stride <= 0:
+        stride = max(1, max_body_len)
+
+    chunks: list[dict] = []
+    pos = 0
     while True:
-        segment = token_ids[pos: pos + content_len]
-        raw_ids = [cls_id] + segment + [sep_id]
-        seq_len = len(raw_ids)
-        pad_len = CHUNK_SIZE - seq_len
+        body_segment = body_ids[pos: pos + max_body_len]
+        raw_ids  = [cls_id] + prefix_ids + body_segment + [sep_id]
+        seq_len  = len(raw_ids)
+        pad_len  = CHUNK_SIZE - seq_len
 
         chunks.append({
             "input_ids":      torch.tensor(raw_ids + [pad_id] * pad_len, dtype=torch.long),
@@ -78,7 +89,7 @@ def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
             "token_type_ids": torch.zeros(CHUNK_SIZE, dtype=torch.long),
         })
 
-        if pos + content_len >= len(token_ids):
+        if pos + max_body_len >= len(body_ids):
             break
         pos += stride
 
@@ -88,10 +99,11 @@ def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
 def predict_document(
     model: ESGModel,
     tokenizer: BertTokenizer,
-    text: str,
+    prefix: str,
+    body: str,
     threshold: float,
 ) -> int:
-    chunks = sliding_window(text, tokenizer)
+    chunks = sliding_window_with_prefix(prefix, body, tokenizer)
 
     all_logits = []
     for i in range(0, len(chunks), BATCH_SIZE):
@@ -104,9 +116,9 @@ def predict_document(
             out = model(**inp)
         all_logits.append(out["logits1"].cpu())
 
-    stacked  = torch.cat(all_logits, dim=0)                  # (n_chunks, 2)
-    probs    = torch.softmax(stacked, dim=-1)                 # (n_chunks, 2)
-    prob_yes = probs[:, 1].mean().item()                      # mean-pool across chunks
+    stacked  = torch.cat(all_logits, dim=0)
+    probs    = torch.softmax(stacked, dim=-1)
+    prob_yes = probs[:, 1].max().item()   # max-pool across chunks
     return 1 if prob_yes >= threshold else 0
 
 
@@ -147,9 +159,16 @@ def main():
         esg_type  = item.get("ESG_Type", "")
         data      = item.get("data", "")
         image_raw = item.get("extract_image_raw", "")
-        text      = f"判斷：以下ESG文字是否包含具體承諾？原文: {image_raw} 摘要: {data} 類別: {esg_type}"
+        prefix = (
+            "判斷ESG文字是否有具體承諾。"
+            "Yes=有明確行動、時程、量化目標、完成狀態、可驗證計畫；"
+            "No=僅願景、口號、模糊宣示。"
+            f"摘要：{data}。"
+            f"類別：{esg_type}。"
+            "原文："
+        )
 
-        p1  = predict_document(model, tokenizer, text, threshold)
+        p1  = predict_document(model, tokenizer, prefix, image_raw, threshold)
         gt1 = _parse_gt1(item.get("task1"))
         results.append({"item": item, "p1": p1, "gt1": gt1})
 
