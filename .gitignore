@@ -44,6 +44,7 @@ records/smoke_*.txt
 *.jsonl
 *.csv
 *.pdf
+*.json
 
 
 esg_macbert_output/
@@ -64,3 +65,4 @@ esg_macbert_task2_output/
 esg_macbert_task2_output_hnm/
 esg_macbert_task3_output/
 esg_macbert_task3_output_hnm/
+models/

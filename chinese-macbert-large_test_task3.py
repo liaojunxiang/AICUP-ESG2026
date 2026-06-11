@@ -16,7 +16,7 @@ OUTPUT_DIR     = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\predictions\task3
 DEVICE         = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 CHUNK_SIZE    = 512
-CHUNK_OVERLAP = 50
+CHUNK_OVERLAP = 96
 BATCH_SIZE    = 32
 
 _T3_STR  = {0: "Clear", 1: "Not Clear", 2: "Misleading", 3: "N/A"}
@@ -28,18 +28,20 @@ _GT3_MAP = {
 }
 
 
-def _load_biases(model_dir: str) -> tuple[float, float]:
-    """Returns (not_clear_bias, misleading_bias)."""
+def _load_threshold_config(model_dir: str) -> tuple[float, float, float, str]:
+    """Returns (t_ml, t_nc, t_na, pool_strategy)."""
     cfg_path = os.path.join(model_dir, "threshold_config.json")
     if os.path.exists(cfg_path):
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        nc = float(cfg.get("not_clear_bias",  0.0))
-        ml = float(cfg.get("misleading_bias", 0.0))
-        print(f"[Config] not_clear_bias={nc:.4f}  misleading_bias={ml:.4f}")
-        return nc, ml
-    print("[Config] No threshold_config.json found, biases = 0.0")
-    return 0.0, 0.0
+        t_ml     = float(cfg.get("t_ml",          0.25))
+        t_nc     = float(cfg.get("t_nc",          0.25))
+        t_na     = float(cfg.get("t_na",          0.25))
+        strategy = str(cfg.get("pool_strategy",  "mean"))
+        print(f"[Config] pool={strategy}  t_ml={t_ml:.2f}  t_nc={t_nc:.2f}  t_na={t_na:.2f}")
+        return t_ml, t_nc, t_na, strategy
+    print("[Config] No threshold_config.json found — using defaults")
+    return 0.25, 0.25, 0.25, "mean"
 
 
 class ESGModel(BertPreTrainedModel):
@@ -83,43 +85,97 @@ class ESGModel(BertPreTrainedModel):
         return {"logits3": self.classifier(pooled)}
 
 
-def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
-    token_ids   = tokenizer.encode(text, add_special_tokens=False)
-    cls_id      = tokenizer.cls_token_id
-    sep_id      = tokenizer.sep_token_id
-    pad_id      = tokenizer.pad_token_id
-    content_len = CHUNK_SIZE - 2
-    stride      = content_len - CHUNK_OVERLAP
+def _max_pool_doc(chunk_probs: np.ndarray) -> np.ndarray:
+    pooled = chunk_probs.max(axis=0)
+    return pooled / pooled.sum()
 
+
+def _topk_mean_pool(chunk_probs: np.ndarray, k: int = 2) -> np.ndarray:
+    k = min(k, len(chunk_probs))
+    scores = np.array([
+        np.sort(chunk_probs[:, c])[-k:].mean()
+        for c in range(chunk_probs.shape[1])
+    ])
+    return scores / scores.sum()
+
+
+_POOL_FN = {
+    "mean":      lambda c: c.mean(axis=0),
+    "max":       _max_pool_doc,
+    "top2_mean": lambda c: _topk_mean_pool(c, k=2),
+}
+
+
+def _apply_task3_rule(p: np.ndarray, t_ml: float, t_nc: float, t_na: float) -> int:
+    if p[2] >= t_ml:
+        return 2
+    if p[1] >= t_nc:
+        return 1
+    if p[3] >= t_na:
+        return 3
+    return int(np.argmax(p))
+
+
+def sliding_window_with_prefix(
+    prefix: str,
+    body: str,
+    tokenizer: BertTokenizer,
+) -> list[dict]:
+    cls_id     = tokenizer.cls_token_id
+    sep_id     = tokenizer.sep_token_id
+    pad_id     = tokenizer.pad_token_id
+    prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+    body_ids   = tokenizer.encode(body,   add_special_tokens=False)
+
+    content_len = CHUNK_SIZE - 2
+    body_len    = content_len - len(prefix_ids)
+
+    if body_len < 64:
+        prefix_ids = prefix_ids[: content_len - 64]
+        body_len   = 64
+
+    stride = max(1, body_len - CHUNK_OVERLAP)
     chunks, pos = [], 0
     while True:
-        segment = token_ids[pos: pos + content_len]
+        segment = prefix_ids + body_ids[pos: pos + body_len]
         raw_ids = [cls_id] + segment + [sep_id]
         seq_len = len(raw_ids)
         pad_len = CHUNK_SIZE - seq_len
-
         chunks.append({
             "input_ids":      torch.tensor(raw_ids + [pad_id] * pad_len, dtype=torch.long),
             "attention_mask": torch.tensor([1] * seq_len + [0] * pad_len, dtype=torch.long),
             "token_type_ids": torch.zeros(CHUNK_SIZE, dtype=torch.long),
         })
-
-        if pos + content_len >= len(token_ids):
+        if pos + body_len >= len(body_ids):
             break
         pos += stride
-
     return chunks
+
+
+def _build_prefix(esg_type: str, data: str) -> str:
+    return (
+        "任務：判斷 ESG 陳述屬於 Clear、Not Clear、Misleading 或 N/A。"
+        "Clear=有明確 ESG 承諾，且包含具體數字、年份、比例、目標、完成狀態、認證或查核。"
+        "Not Clear=有 ESG 承諾，但只有願景、方向、持續推動、強化、提升等模糊描述，缺少量化指標或具體佐證。"
+        "Misleading=ESG 陳述可能誇大、宣稱不實、缺乏依據、與事實矛盾，或有漂綠疑慮。"
+        "N/A=不是 ESG 承諾，或只是一般業務、財務、產品、背景、新聞描述。"
+        f"類別：{esg_type}。摘要：{data}。原文："
+    )
 
 
 def predict_document(
     model: ESGModel,
     tokenizer: BertTokenizer,
-    text: str,
-    nc_bias: float = 0.0,
-    ml_bias: float = 0.0,
+    prefix: str,
+    body: str,
+    t_ml: float,
+    t_nc: float,
+    t_na: float,
+    pool_strategy: str = "mean",
 ) -> tuple[int, np.ndarray]:
-    """Returns (predicted_label, mean_probs_array)."""
-    chunks = sliding_window(text, tokenizer)
+    """Returns (predicted_label, pooled_probs_array)."""
+    chunks = sliding_window_with_prefix(prefix, body, tokenizer)
+    pool_fn = _POOL_FN.get(pool_strategy, _POOL_FN["mean"])
 
     all_probs = []
     for i in range(0, len(chunks), BATCH_SIZE):
@@ -130,31 +186,19 @@ def predict_document(
         }
         with torch.no_grad():
             out = model(**inp)
-        probs = torch.softmax(out["logits3"].cpu(), dim=-1)
+        probs = torch.softmax(out["logits3"].cpu(), dim=-1).numpy()
         all_probs.append(probs)
 
-    stacked    = torch.cat(all_probs, dim=0)     # (n_chunks, 4)
-    mean_probs = stacked.mean(dim=0).numpy()     # (4,)
-    mean_probs[1] += nc_bias
-    mean_probs[2] += ml_bias
-    return int(mean_probs.argmax()), mean_probs
+    chunk_probs = np.vstack(all_probs)          # (n_chunks, 4)
+    pooled      = pool_fn(chunk_probs)          # (4,)
+    label       = _apply_task3_rule(pooled, t_ml, t_nc, t_na)
+    return label, pooled
 
 
 def _parse_gt3(raw) -> int | None:
     if raw is None:
         return None
     return _GT3_MAP.get(str(raw).strip().lower())
-
-
-def _build_text(esg_type: str, data: str, image_raw: str) -> str:
-    return (
-        f"任務：判斷ESG承諾語義清晰度與漂綠風險。"
-        f"Clear=有明確ESG承諾且含具體數字或年份或比例目標；"
-        f"Not Clear=有ESG承諾但語義模糊缺乏量化指標；"
-        f"Misleading=ESG陳述有誇大或誤導有漂綠疑慮；"
-        f"N/A=非ESG承諾僅為一般業務或財務或背景描述。"
-        f"[原文] {image_raw} | 摘要: {data} | 類別: {esg_type}"
-    )
 
 
 def _print_confusion_matrix(y_true: np.ndarray, y_pred: np.ndarray) -> None:
@@ -174,7 +218,7 @@ def main():
     out_full    = os.path.join(OUTPUT_DIR, "predictions_task3.jsonl")
     out_summary = os.path.join(OUTPUT_DIR, "summary_task3.jsonl")
 
-    nc_bias, ml_bias = _load_biases(MODEL_DIR)
+    t_ml, t_nc, t_na, pool_strategy = _load_threshold_config(MODEL_DIR)
 
     tokenizer = BertTokenizer.from_pretrained(MODEL_DIR)
     config    = BertConfig.from_pretrained(MODEL_DIR)
@@ -189,14 +233,14 @@ def main():
 
     results = []
     for item in tqdm(records, desc="Task3 Inference"):
-        text = _build_text(
-            item.get("ESG_Type", ""),
-            item.get("data", ""),
-            item.get("extract_image_raw", ""),
+        prefix = _build_prefix(item.get("ESG_Type", ""), item.get("data", ""))
+        body   = item.get("extract_image_raw", "")
+        p3, pooled = predict_document(
+            model, tokenizer, prefix, body,
+            t_ml=t_ml, t_nc=t_nc, t_na=t_na, pool_strategy=pool_strategy,
         )
-        p3, probs = predict_document(model, tokenizer, text, nc_bias=nc_bias, ml_bias=ml_bias)
-        gt3       = _parse_gt3(item.get("task3"))
-        results.append({"item": item, "p3": p3, "gt3": gt3, "probs": probs.tolist()})
+        gt3 = _parse_gt3(item.get("task3"))
+        results.append({"item": item, "p3": p3, "gt3": gt3, "probs": pooled.tolist()})
 
     with open(out_full, "w", encoding="utf-8") as fout:
         for r in results:
@@ -225,15 +269,14 @@ def main():
     print(f"\n{'='*60}")
     print(f"  Total samples : {total}")
 
-    # 預測分布統計
     pred_counts = np.bincount([r["p3"] for r in results], minlength=4)
     print(f"\n  Prediction distribution:")
     for i, name in enumerate(["Clear", "Not Clear", "Misleading", "N/A"]):
         print(f"    {name:<12}: {pred_counts[i]:>4}  ({pred_counts[i]/total*100:.1f}%)")
 
     if has_gt3:
-        y3   = np.array([r["gt3"] for r in results])
-        p3   = np.array([r["p3"]  for r in results])
+        y3 = np.array([r["gt3"] for r in results])
+        p3 = np.array([r["p3"]  for r in results])
         acc3      = float((p3 == y3).mean())
         f1_macro3 = f1_score(y3, p3, average="macro",  zero_division=0)
         f1_per3   = f1_score(y3, p3, average=None,     zero_division=0, labels=[0, 1, 2, 3])
@@ -255,9 +298,11 @@ def main():
         _print_confusion_matrix(y3, p3)
 
         metrics = {
-            "total": total,
-            "not_clear_bias": nc_bias,
-            "misleading_bias": ml_bias,
+            "total":         total,
+            "pool_strategy": pool_strategy,
+            "t_ml":          t_ml,
+            "t_nc":          t_nc,
+            "t_na":          t_na,
             "task3": {
                 "accuracy": round(acc3, 4),
                 "macro_f1": round(f1_macro3, 4),

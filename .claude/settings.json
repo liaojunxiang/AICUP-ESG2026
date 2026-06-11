@@ -8,7 +8,21 @@
       "Bash(python -c \"import torch; print\\('CUDA available:', torch.cuda.is_available\\(\\)\\); print\\('Device count:', torch.cuda.device_count\\(\\)\\); print\\('Device name:', torch.cuda.get_device_name\\(0\\) if torch.cuda.is_available\\(\\) else 'N/A'\\); print\\('PyTorch version:', torch.__version__\\)\")",
       "PowerShell(conda env list)",
       "PowerShell(Get-ChildItem \"C:\\\\Users\\\\liaojunxiang\" -Directory | Select-Object Name; Get-ChildItem \"C:\\\\Users\\\\liaojunxiang\\\\AppData\\\\Local\" -Directory | Where-Object { $_.Name -match \"python|miniconda|anaconda|venv|env\" } | Select-Object Name)",
-      "PowerShell(& \"C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe\" -c \"import torch; print\\('CUDA available:', torch.cuda.is_available\\(\\)\\); print\\('Device count:', torch.cuda.device_count\\(\\)\\); print\\('Device name:', torch.cuda.get_device_name\\(0\\) if torch.cuda.is_available\\(\\) else 'N/A'\\); print\\('PyTorch version:', torch.__version__\\)\")"
+      "PowerShell(& \"C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe\" -c \"import torch; print\\('CUDA available:', torch.cuda.is_available\\(\\)\\); print\\('Device count:', torch.cuda.device_count\\(\\)\\); print\\('Device name:', torch.cuda.get_device_name\\(0\\) if torch.cuda.is_available\\(\\) else 'N/A'\\); print\\('PyTorch version:', torch.__version__\\)\")",
+      "Bash(python -c ' *)",
+      "Bash(python -c \"import pypdf; print\\('pypdf ok'\\)\")",
+      "Bash(python -c \"import PyPDF2; print\\('PyPDF2 ok'\\)\")",
+      "PowerShell(Start-Sleep -Seconds 10; $f = \"C:\\\\Users\\\\LIAOJU~1\\\\AppData\\\\Local\\\\Temp\\\\6\\\\claude\\\\c--Users-liaojunxiang-Desktop-ESG-AICUP2026\\\\8546c54e-dc82-4b76-8ac6-9dbf171b0559\\\\tasks\\\\b2uv8bh13.output\"; \\(Get-Item $f\\).Length; Get-Content $f -TotalCount 20)",
+      "PowerShell(& \"C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe\" -c \"import fitz; print\\('fitz/pymupdf:', fitz.__version__\\)\")",
+      "Bash(python -c \"import fitz; print\\('fitz ok'\\)\")",
+      "Bash(python -c \"import requests; print\\('requests ok'\\)\")",
+      "Bash(python -c \"import PIL; print\\('PIL ok'\\)\")",
+      "Bash(C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe -c \"import fitz; print\\('fitz ok'\\)\")",
+      "Bash(C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe -c \"import requests; print\\('requests ok'\\)\")",
+      "PowerShell(C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe -c \"import fitz; print\\('fitz ok'\\)\" 2>&1)",
+      "PowerShell(C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe -c \"import requests; print\\('requests ok'\\)\" 2>&1)",
+      "Bash(python -m pip install requests pypdf tqdm)",
+      "Bash(python down_test2000.py)"
     ]
   }
 }

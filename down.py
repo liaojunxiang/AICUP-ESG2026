@@ -23,10 +23,10 @@ from pypdf import PdfReader, PdfWriter
 from tqdm import tqdm
 
 # ── 路徑設定 ─────────────────────────────────────────────────────────────────
-CACHE_DIR = Path("output/_cache")
-FULL_DIR  = Path("output/full_pdfs")
-PAGE_DIR  = Path("output/page_pdfs")
-OUTPUT_CSV = Path("output/result.csv")
+CACHE_DIR = Path("output2000/_cache")
+FULL_DIR  = Path("output2000/full_pdfs")
+PAGE_DIR  = Path("output2000/page_pdfs")
+OUTPUT_CSV = Path("output2000/result.csv")
 
 for d in [CACHE_DIR, FULL_DIR, PAGE_DIR]:
     d.mkdir(parents=True, exist_ok=True)
