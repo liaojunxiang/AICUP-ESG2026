@@ -32,10 +32,9 @@ ESG_KEYWORDS: list[str] = [
     "包容性", "生態保育", "增加"
 ]
 
-TRAIN_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\train.jsonl"
+TRAIN_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\vlm_predictions_from_qwen_tol_train.jsonl"
 EVAL_FILE_PATH  = [
-    r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\val.jsonl",
-    r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\test.jsonl",
+    r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\vlm_predictions_from_qwen_tol_val.jsonl",
 ]
 MODEL_NAME  = "hfl/chinese-macbert-large"
 OUTPUT_DIR  = "./esg_macbert_task2_output"
@@ -72,20 +71,11 @@ class ESGDataset(Dataset):
                     raw = raw.strip()
                     if not raw:
                         continue
-                    item      = json.loads(raw)
-                    esg_type  = item.get("ESG_Type", "")
-                    data      = item.get("data", "")
-                    image_raw = item.get("extract_image_raw", "")
-                    label2    = _parse_label2(item.get("task2", 0))
+                    item   = json.loads(raw)
+                    data   = item.get("data", "")
+                    label2 = _parse_label2(item.get("task2", 0))
 
-                    text   = (
-                        f"ESG佐證判斷 類別：{esg_type} "
-                        f"判斷此ESG文本的佐證等級："
-                        f"Yes=具備量化目標、明確時程、行動方案或已完成實績與第三方驗證；"
-                        f"No=僅有模糊承諾或宣示性表態、缺乏具體計畫；"
-                        f"N/A=文本並非ESG承諾或不適用。"
-                        f"摘要：{data} 原文：{image_raw}"
-                    )
+                    text   = f"判斷：以下ESG承諾是否附有具體執行計畫或支持佐證？原文: {data}"
                     chunks = self._sliding_window(text)
                     n      = len(chunks)
 

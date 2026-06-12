@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import numpy as np
@@ -10,7 +11,7 @@ from tqdm import tqdm
 os.environ.setdefault("HF_HUB_DISABLE_DISCUSSIONS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-TEST_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_qwen3.7_data\test.jsonl"
+TEST_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vpesg4k_test_2000.json"
 MODEL_DIR      = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\esg_macbert_task2_output"
 OUTPUT_DIR     = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\predictions\task2"
 DEVICE         = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -126,6 +127,7 @@ def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out_full    = os.path.join(OUTPUT_DIR, "predictions_task2.jsonl")
     out_summary = os.path.join(OUTPUT_DIR, "summary_task2.jsonl")
+    out_csv     = os.path.join(OUTPUT_DIR, "predictions_task2.csv")
 
     tokenizer = BertTokenizer.from_pretrained(MODEL_DIR)
     config    = BertConfig.from_pretrained(MODEL_DIR)
@@ -141,25 +143,22 @@ def main():
         t_na = _m.get("threshold_na", t_na)
     print(f"[Threshold] t_no={t_no:.2f}  t_na={t_na:.2f}")
 
-    records = []
     with open(TEST_FILE_PATH, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                records.append(json.loads(line))
+        raw = f.read().strip()
+    if raw.startswith("["):
+        records = json.loads(raw)
+    else:
+        records = [json.loads(line) for line in raw.splitlines() if line.strip()]
 
     results = []
     for item in tqdm(records, desc="Task2 Inference"):
-        esg_type  = item.get("ESG_Type", "")
-        data      = item.get("data", "")
-        image_raw = item.get("extract_image_raw", "")
-        text      = (
-            f"ESG佐證判斷 類別：{esg_type} "
+        data = item.get("data", "")
+        text = (
             f"判斷此ESG文本的佐證等級："
             f"Yes=具備量化目標、明確時程、行動方案或已完成實績與第三方驗證；"
             f"No=僅有模糊承諾或宣示性表態、缺乏具體計畫；"
             f"N/A=文本並非ESG承諾或不適用。"
-            f"摘要：{data} 原文：{image_raw}"
+            f"原文：{data}"
         )
 
         p2  = predict_document(model, tokenizer, text, t_no=t_no, t_na=t_na)
@@ -184,6 +183,12 @@ def main():
             if r["gt2"] is not None:
                 row["task2_correct"] = (r["p2"] == r["gt2"])
             fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    with open(out_csv, "w", encoding="utf-8", newline="") as fout:
+        writer = csv.writer(fout)
+        writer.writerow(["id", "evidence_status"])
+        for r in results:
+            writer.writerow([r["item"].get("id", ""), _T2_STR[r["p2"]]])
 
     total   = len(results)
     has_gt2 = results[0]["gt2"] is not None if results else False
@@ -227,6 +232,7 @@ def main():
     print(f"\n{'='*60}")
     print(f"  predictions → {out_full}")
     print(f"  summary     → {out_summary}")
+    print(f"  csv         → {out_csv}")
 
 
 if __name__ == "__main__":
