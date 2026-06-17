@@ -22,7 +22,26 @@
       "PowerShell(C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe -c \"import fitz; print\\('fitz ok'\\)\" 2>&1)",
       "PowerShell(C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe -c \"import requests; print\\('requests ok'\\)\" 2>&1)",
       "Bash(python -m pip install requests pypdf tqdm)",
-      "Bash(python down_test2000.py)"
+      "Bash(python down_test2000.py)",
+      "PowerShell(\\(Get-Content \"C:\\\\Users\\\\liaojunxiang\\\\Desktop\\\\ESG_AICUP2026\\\\down.py\" -Raw\\) -split \"`n\" | Select-Object -Last 80 | Out-String)",
+      "PowerShell($json = Get-Content \"C:\\\\Users\\\\liaojunxiang\\\\Desktop\\\\ESG_AICUP2026\\\\vpesg4k_test_2000.json\" -Raw | ConvertFrom-Json; Write-Host \"Total entries: $\\($json.Count\\)\"; $uniqueUrls = $json | Select-Object -ExpandProperty pdf_url -Unique; Write-Host \"Unique URLs: $\\($uniqueUrls.Count\\)\")",
+      "Bash(dir \"C:\\\\Users\\\\liaojunxiang\\\\Desktop\\\\ESG_AICUP2026\\\\esg_macbert_task4_output\" /s /b)",
+      "Bash(findstr /i \"\\\\.bin\\\\|\\\\.safetensors\\\\|\\\\.pt\")",
+      "Bash(C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe -c \"import huggingface_hub; print\\(huggingface_hub.__version__\\)\")",
+      "PowerShell(& \"C:\\\\Users\\\\liaojunxiang\\\\.conda\\\\envs\\\\AICUPTEST1\\\\python.exe\" -c \"import huggingface_hub; print\\(huggingface_hub.__version__\\)\")",
+      "Bash(python -c \"import sys; print\\('\\\\n'.join\\(sys.path\\)\\)\")",
+      "Bash(where python3 *)",
+      "Bash(conda activate *)",
+      "Bash(python -c \"import numpy; print\\(numpy.__version__\\)\")",
+      "Bash(py -3.12 -c \"import numpy; print\\(numpy.__version__\\)\")",
+      "Bash(py -3.11 -c \"import numpy; print\\(numpy.__version__\\)\")",
+      "Bash(Select-Object Name)",
+      "Bash(C:/ProgramData/anaconda3/python.exe -c ' *)",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(r'C:\\\\Users\\\\liaojunxiang\\\\Desktop\\\\ESG_AICUP2026\\\\ckiplab_bert_multitask_all.py', encoding='utf-8'\\).read\\(\\)\\); print\\('OK'\\)\")",
+      "Bash(python -c \"import json; lines=[json.loads\\(l\\) for l in open\\(r'C:\\\\Users\\\\liaojunxiang\\\\Desktop\\\\ESG_AICUP2026\\\\vlm_qwen3.7_data\\\\vlm_predictions_from_qwen_tol_val.jsonl', encoding='utf-8'\\) if l.strip\\(\\)]; print\\(f'總筆數: {len\\(lines\\)}'\\); print\\('欄位:', list\\(lines[0].keys\\(\\)\\)\\); print\\('第一筆:', json.dumps\\(lines[0], ensure_ascii=False\\)[:300]\\)\")",
+      "Bash(python -c \"import sys; data=sys.stdin.buffer.read\\(\\); print\\(data.decode\\('utf-8','replace'\\)\\)\")",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(r'C:\\\\Users\\\\liaojunxiang\\\\Desktop\\\\ESG_AICUP2026\\\\predict_ckiplab_multitask.py', encoding='utf-8'\\).read\\(\\)\\); print\\('OK'\\)\")",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(r'C:\\\\Users\\\\liaojunxiang\\\\Desktop\\\\ESG_AICUP2026\\\\esg_qwen3_lora_train.py', encoding='utf-8'\\).read\\(\\)\\); print\\('OK'\\)\")"
     ]
   }
 }

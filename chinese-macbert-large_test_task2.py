@@ -11,109 +11,114 @@ from tqdm import tqdm
 os.environ.setdefault("HF_HUB_DISABLE_DISCUSSIONS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-TEST_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vpesg4k_test_2000.json"
+TEST_FILE_PATH = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\vlm_predictions_from_qwen_test.jsonl"
 MODEL_DIR      = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\esg_macbert_task2_output"
 OUTPUT_DIR     = r"C:\Users\liaojunxiang\Desktop\ESG_AICUP2026\predictions\task2"
 DEVICE         = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-CHUNK_SIZE    = 512
-CHUNK_OVERLAP = 50
-BATCH_SIZE    = 32
+SEQ_A     = 256
+SEQ_B     = 256
+OVERLAP_B = 64
 
 
-class ESGModel(BertPreTrainedModel):
-    _tied_weights_keys: list[str] = []
+class SiameseBert(BertPreTrainedModel):
+    _tied_weights_keys: list = []
 
     @property
-    def all_tied_weights_keys(self) -> dict:
-        return {}
-
-    def tie_weights(self, **kwargs) -> None:
-        return
+    def all_tied_weights_keys(self): return {}
+    def tie_weights(self, **_): return
 
     def __init__(self, config: BertConfig):
         super().__init__(config)
-        self.bert         = BertModel(config)
-        self.dropout_low  = nn.Dropout(0.1)
-        self.dropout_high = nn.Dropout(0.3)
-        self.classifier   = nn.Linear(config.hidden_size * 2, 3)
+        num_labels = getattr(config, "num_labels", 3)
+        self.bert = BertModel(config)
+        self.drop = nn.Dropout(0.1)
+        h = config.hidden_size * 2
+        self.classifier = nn.Sequential(
+            nn.Linear(h * 4, h),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(h, h // 4),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(h // 4, num_labels),
+        )
         self.init_weights()
 
     @staticmethod
-    def _mean_pool(hidden: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        expanded = mask.unsqueeze(-1).float()
-        return (hidden * expanded).sum(1) / expanded.sum(1).clamp(min=1e-9)
+    def _pool(hid, mask):
+        cls  = hid[:, 0]
+        exp  = mask.unsqueeze(-1).float()
+        mean = (hid * exp).sum(1) / exp.sum(1).clamp(min=1e-9)
+        return torch.cat([cls, mean], dim=-1)
 
-    def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **_):
-        outputs  = self.bert(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            token_type_ids=token_type_ids,
-        )
-        cls_rep  = outputs.last_hidden_state[:, 0, :]
-        mean_rep = self._mean_pool(outputs.last_hidden_state, attention_mask)
-        pooled   = torch.cat([cls_rep, mean_rep], dim=-1)
-        logits   = (self.classifier(self.dropout_low(pooled)) +
-                    self.classifier(self.dropout_high(pooled))) / 2.0
-        return {"logits2": logits}
+    def _encode(self, ids, mask, ttype):
+        out = self.bert(input_ids=ids, attention_mask=mask, token_type_ids=ttype)
+        return self._pool(out.last_hidden_state, mask)
+
+    def forward(self, input_ids_a=None, attention_mask_a=None, token_type_ids_a=None,
+                input_ids_b=None, attention_mask_b=None, token_type_ids_b=None, **_):
+        u = self._encode(input_ids_a, attention_mask_a, token_type_ids_a)
+        v = self._encode(input_ids_b, attention_mask_b, token_type_ids_b)
+        x = torch.cat([u, v, (u - v).abs(), u * v], dim=-1)
+        return {"logits2": self.classifier(self.drop(x))}
 
 
-def sliding_window(text: str, tokenizer: BertTokenizer) -> list[dict]:
-    token_ids   = tokenizer.encode(text, add_special_tokens=False)
-    cls_id      = tokenizer.cls_token_id
-    sep_id      = tokenizer.sep_token_id
-    pad_id      = tokenizer.pad_token_id
-    content_len = CHUNK_SIZE - 2
-    stride      = content_len - CHUNK_OVERLAP
+def _enc_single(text: str, max_len: int, tokenizer: BertTokenizer) -> dict:
+    ids = tokenizer.encode(text, add_special_tokens=False)[: max_len - 2]
+    cls, sep, pad = tokenizer.cls_token_id, tokenizer.sep_token_id, tokenizer.pad_token_id
+    raw = [cls] + ids + [sep]
+    n = len(raw); p = max_len - n
+    return {
+        "input_ids":      torch.tensor(raw + [pad] * p, dtype=torch.long).unsqueeze(0),
+        "attention_mask": torch.tensor([1] * n + [0] * p, dtype=torch.long).unsqueeze(0),
+        "token_type_ids": torch.zeros(max_len, dtype=torch.long).unsqueeze(0),
+    }
 
+
+def _chunk_b(text: str, tokenizer: BertTokenizer) -> list[dict]:
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    cls, sep, pad = tokenizer.cls_token_id, tokenizer.sep_token_id, tokenizer.pad_token_id
+    content_len = SEQ_B - 2
+    stride = max(1, content_len - OVERLAP_B)
     chunks, pos = [], 0
     while True:
-        segment = token_ids[pos: pos + content_len]
-        raw_ids = [cls_id] + segment + [sep_id]
-        seq_len = len(raw_ids)
-        pad_len = CHUNK_SIZE - seq_len
-
+        seg  = ids[pos: pos + content_len]
+        raw  = [cls] + seg + [sep]
+        n    = len(raw); p = SEQ_B - n
         chunks.append({
-            "input_ids":      torch.tensor(raw_ids + [pad_id] * pad_len, dtype=torch.long),
-            "attention_mask": torch.tensor([1] * seq_len + [0] * pad_len, dtype=torch.long),
-            "token_type_ids": torch.zeros(CHUNK_SIZE, dtype=torch.long),
+            "input_ids":      torch.tensor(raw + [pad] * p, dtype=torch.long).unsqueeze(0),
+            "attention_mask": torch.tensor([1] * n + [0] * p, dtype=torch.long).unsqueeze(0),
+            "token_type_ids": torch.zeros(SEQ_B, dtype=torch.long).unsqueeze(0),
         })
-
-        if pos + content_len >= len(token_ids):
+        if pos + content_len >= len(ids):
             break
         pos += stride
-
     return chunks
 
 
 def predict_document(
-    model: ESGModel,
+    model: SiameseBert,
     tokenizer: BertTokenizer,
-    text: str,
+    text_a: str,
+    text_b: str,
     t_no: float = 0.20,
     t_na: float = 0.28,
 ) -> int:
-    chunks = sliding_window(text, tokenizer)
-
-    all_probs = []
-    for i in range(0, len(chunks), BATCH_SIZE):
-        batch = chunks[i: i + BATCH_SIZE]
-        inp = {
-            k: torch.stack([c[k] for c in batch]).to(DEVICE)
-            for k in ("input_ids", "attention_mask", "token_type_ids")
-        }
-        with torch.no_grad():
-            out = model(**inp)
-        probs = torch.softmax(out["logits2"].cpu(), dim=-1)
-        all_probs.append(probs)
-
-    stacked = torch.cat(all_probs, dim=0)
-    p       = stacked.mean(dim=0).numpy()   # (3,)
-    if p[1] >= t_no:   # No first (higher precision, lower threshold)
+    enc_a = {k + "_a": v.to(DEVICE) for k, v in _enc_single(text_a, SEQ_A, tokenizer).items()}
+    b_chunks = _chunk_b(text_b, tokenizer)
+    probs_list = []
+    with torch.no_grad():
+        for enc_b_raw in b_chunks:
+            enc_b = {k + "_b": v.to(DEVICE) for k, v in enc_b_raw.items()}
+            out = model(**enc_a, **enc_b)
+            probs_list.append(torch.softmax(out["logits2"].cpu(), dim=-1).squeeze(0).numpy())
+    p = np.mean(probs_list, axis=0)
+    if p[1] >= t_no:
         return 1
-    if p[0] >= t_na:   # N/A second
+    if p[0] >= t_na:
         return 0
-    return 2           # Yes default
+    return 2
 
 
 _T2_STR  = {0: "N/A", 1: "No", 2: "Yes"}
@@ -131,9 +136,8 @@ def main():
 
     tokenizer = BertTokenizer.from_pretrained(MODEL_DIR)
     config    = BertConfig.from_pretrained(MODEL_DIR)
-    model     = ESGModel.from_pretrained(MODEL_DIR, config=config).to(DEVICE).eval()
+    model     = SiameseBert.from_pretrained(MODEL_DIR, config=config).to(DEVICE).eval()
 
-    # 讀取訓練時 grid-search 到的最佳閾值，找不到則用保守預設值
     metrics_path = os.path.join(MODEL_DIR, "final_metrics.json")
     t_no, t_na = 0.20, 0.28
     if os.path.exists(metrics_path):
@@ -143,25 +147,24 @@ def main():
         t_na = _m.get("threshold_na", t_na)
     print(f"[Threshold] t_no={t_no:.2f}  t_na={t_na:.2f}")
 
+    records = []
     with open(TEST_FILE_PATH, "r", encoding="utf-8") as f:
-        raw = f.read().strip()
-    if raw.startswith("["):
-        records = json.loads(raw)
-    else:
-        records = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        for line in f:
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
 
     results = []
     for item in tqdm(records, desc="Task2 Inference"):
-        data = item.get("data", "")
-        text = (
-            f"判斷此ESG文本的佐證等級："
-            f"Yes=具備量化目標、明確時程、行動方案或已完成實績與第三方驗證；"
-            f"No=僅有模糊承諾或宣示性表態、缺乏具體計畫；"
-            f"N/A=文本並非ESG承諾或不適用。"
-            f"原文：{data}"
+        data   = item.get("data", "")
+        img    = item.get("extract_image", "") or data
+        text_a = (
+            f"判斷ESG承諾是否附有具體執行計畫或支持佐證。"
+            f"Yes=有計畫有數據；No=有承諾但無計畫；N/A=非ESG承諾。"
+            f"{data}"
         )
 
-        p2  = predict_document(model, tokenizer, text, t_no=t_no, t_na=t_na)
+        p2  = predict_document(model, tokenizer, text_a, img, t_no=t_no, t_na=t_na)
         gt2 = _parse_gt2(item.get("task2"))
         results.append({"item": item, "p2": p2, "gt2": gt2})
 
@@ -186,7 +189,7 @@ def main():
 
     with open(out_csv, "w", encoding="utf-8", newline="") as fout:
         writer = csv.writer(fout)
-        writer.writerow(["id", "evidence_status"])
+        writer.writerow(["id", "commitment_support"])
         for r in results:
             writer.writerow([r["item"].get("id", ""), _T2_STR[r["p2"]]])
 
