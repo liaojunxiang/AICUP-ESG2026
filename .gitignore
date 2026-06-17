@@ -32,14 +32,13 @@ error/
 records/smoke_*.jsonl
 records/smoke_*.txt
 
-# Keep labeled tabular data and source code trackable.
-!data/
-!data/*.csv
-!data/*.json
-!data/*.xlsx
+# Keep source code trackable.
 !scripts/
 !scripts/*.py
 !scripts/*.html
+
+# Exclude data folder
+data/
 *.png
 *.jsonl
 *.csv
